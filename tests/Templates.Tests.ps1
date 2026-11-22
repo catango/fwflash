@@ -2,7 +2,7 @@
 
 BeforeDiscovery {
     # needed at discovery time for -ForEach
-    $script:Nasty = @('p<a>s&s"w\ord''x', "it's", '<>&"''', 'a]]>b', '{{ADMIN_USER}}', '$(calc)', 'back`tick', "curly‘quote’", 'ünï€ode')
+    $script:Nasty = @('p<a>s&s"w\ord''x', "it's", '<>&"''', 'a]]>b', '{{ADMIN_USER}}', '$(calc)', 'back`tick', "curly$([char]0x2018)quote$([char]0x2019)", "u$([char]0xFC)n$([char]0xEF)$([char]0x20AC)ode")
 }
 
 BeforeAll {

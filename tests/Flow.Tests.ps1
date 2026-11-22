@@ -31,7 +31,8 @@ Describe 'builder control flow (mocked)' {
             elseif ($PSBoundParameters.ContainsKey('DiskNumber')) { [pscustomobject]@{ PartitionNumber = 1; Offset = 1MB; Size = 10GB; Type = 'Basic'; DriveLetter = '' } }
         }
         Mock Get-CimInstance { [pscustomobject]@{ Name = 'C:\pagefile.sys' } }
-        Mock Mount-DiskImage { [pscustomobject]@{ ImagePath = 'x' } }
+        # DriveLetter lets the (real, on Windows) Get-Volume bind the piped object by property name
+        Mock Mount-DiskImage { [pscustomobject]@{ ImagePath = 'x'; DriveLetter = 'I' } }
         Mock Get-Volume { [pscustomobject]@{ DriveLetter = 'I' } }
         Mock Dismount-DiskImage { }
         Mock Get-WindowsImage {
