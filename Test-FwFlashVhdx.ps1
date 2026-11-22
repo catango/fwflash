@@ -25,6 +25,9 @@
     Folder for the VHDX (default %TEMP%\fwflash-vhdx-test). Needs the VHDX size free.
 .PARAMETER SwitchName
     Virtual switch to attach (default 'Default Switch').
+.PARAMETER AdminPassword
+    Optional SecureString for the guest admin 'fwadmin'. Without it a random password is used
+    (and not recorded), so pass one together with -KeepVm if you want to log in to the VM.
 .PARAMETER TailscaleAuthKey
     Optional. Together with -TailscaleMsiPath, Tailscale is installed and asserted.
 .PARAMETER TailscaleMsiPath
@@ -44,6 +47,7 @@ param(
     [string]$Edition = 'Windows 11 Pro',
     [string]$WorkDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'fwflash-vhdx-test'),
     [string]$SwitchName = 'Default Switch',
+    [securestring]$AdminPassword,
     [securestring]$TailscaleAuthKey,
     [string]$TailscaleMsiPath,
     [ValidateRange(5, 240)][int]$TimeoutMinutes = 30,
@@ -80,10 +84,16 @@ $vhdx    = Join-Path $WorkDir "$vmName.vhdx"
 $adminUser = 'fwadmin'
 
 # Random password containing XML/PowerShell-special characters on purpose.
-$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-$bytes = New-Object byte[] 12; $rng.GetBytes($bytes)
-$plainPw = 'Aa1<&>' + (([Convert]::ToBase64String($bytes)) -replace '[^A-Za-z0-9]', 'x')
-$securePw = ConvertTo-SecureString $plainPw -AsPlainText -Force
+if ($AdminPassword) {
+    $securePw = $AdminPassword
+    $plainPw = (New-Object System.Net.NetworkCredential('', $AdminPassword)).Password
+}
+else {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $bytes = New-Object byte[] 12; $rng.GetBytes($bytes)
+    $plainPw = 'Aa1<&>' + (([Convert]::ToBase64String($bytes)) -replace '[^A-Za-z0-9]', 'x')
+    $securePw = ConvertTo-SecureString $plainPw -AsPlainText -Force
+}
 $cred = New-Object System.Management.Automation.PSCredential($adminUser, $securePw)
 
 $results = New-Object System.Collections.Generic.List[object]
@@ -182,7 +192,7 @@ finally {
             Remove-Item -LiteralPath $vhdx -Force -ErrorAction SilentlyContinue
         }
     }
-    else { Write-Host "VM '$vmName' and '$vhdx' kept (-KeepVm). Password for $adminUser was random and is not recorded." }
+    else { Write-Host "VM '$vmName' and '$vhdx' kept (-KeepVm). Log in as $adminUser with the password you passed (a random one is not recorded)." }
 }
 
 $results | Format-Table -AutoSize -Wrap | Out-String | Write-Host

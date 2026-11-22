@@ -50,6 +50,8 @@ Secrets (`-AdminPassword`, `-TailscaleAuthKey`) are `SecureString` only and are 
 `BUILDINFO.txt`. **The finished stick holds both in plaintext** (`C:\Setup\firstlogon.ps1`,
 `C:\Setup\fwflash.config.json`) – see [Cleanup](#cleanup).
 
+> **Step-by-step test plan for a Windows 11 PC + external USB SSD: [docs/TESTING.md](docs/TESTING.md).**
+
 ## Build (path A: this tool does everything)
 
 Dry run first – changes nothing:
