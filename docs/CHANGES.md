@@ -42,6 +42,6 @@ without a value, or a typo in a template, fails the build before any disk is tou
 
 ## Known limitations
 
-* `wuauserv` can be switched back on by Windows' update-health services over time.
+* `wuauserv` is put back to *Manual* by Windows' update-health service (WaaSMedicSvc); seen in the Hyper-V boot test on 2026-11-22 (the first-logon step logged OK, `UsoSvc` stayed Disabled). The guard that matters is the policy `NoAutoUpdate=1` (set by the same step): Manual means on demand only, nothing scans or installs by itself. The boot test therefore checks the policy, `UsoSvc` and that `wuauserv` is not running, not its start type.
 * The auth key is stored on the stick (needed so the startup task can re-join after a reboot). Use a
   short-expiry, tagged key and wipe the stick.

@@ -219,7 +219,7 @@ startup task runs on every boot, brings the internal disks online again and re-j
 
 RDP + NLA; RDP firewall rules (all rules of the *Remote Desktop* group, language independent) limited to
 `LocalSubnet` and `100.64.0.0/10`; network profile Private; no sleep/hibernate/Fast Startup; Windows
-Update blocked (`NoAutoUpdate`, `wuauserv` and `UsoSvc` disabled – Windows may re-enable services over time);
+Update blocked (`NoAutoUpdate=1`, `wuauserv` and `UsoSvc` disabled; Windows resets `wuauserv` to Manual by itself, so the policy is the real guard and the boot test checks it);
 internal disks online (`Set-StorageSetting -NewDiskPolicy OnlineAll` **plus** explicit `Set-Disk -IsOffline $false`,
 because the policy only affects disks not seen before); Wake-on-LAN; silent Tailscale MSI install
 (`TS_UNATTENDEDMODE=always TS_ALLOWINCOMINGCONNECTIONS=always TS_INSTALLUPDATES=never TS_NOLAUNCH=yes`); a SYSTEM

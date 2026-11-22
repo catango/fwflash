@@ -9,7 +9,7 @@
        switch you name) and boots it.
     3. Waits up to -TimeoutMinutes (default 30) for C:\Setup\ip.txt via PowerShell Direct.
     4. Asserts: RDP enabled with NLA, RDP firewall RemoteAddress = LocalSubnet + 100.64.0.0/10,
-       wuauserv disabled, hibernate off, startup task present, Tailscale installed when a key
+       Windows Update blocked (NoAutoUpdate=1, UsoSvc disabled, wuauserv not running), hibernate off, startup task present, Tailscale installed when a key
        was given. Prints a PASS/FAIL table; exit code 1 if anything failed.
     5. Removes the VM and the VHDX unless -KeepVm.
 
@@ -154,6 +154,8 @@ try {
         $rules = @(Get-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction SilentlyContinue)
         $addr = @($rules | ForEach-Object { , @((Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_).RemoteAddress) })
         $wu = Get-Service -Name wuauserv -ErrorAction SilentlyContinue
+        $uso = Get-Service -Name UsoSvc -ErrorAction SilentlyContinue
+        $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
         $task = Get-ScheduledTask -TaskName 'FwFlash-Startup' -ErrorAction SilentlyContinue
         [pscustomobject]@{
             Deny        = (Get-ItemProperty $ts).fDenyTSConnections
@@ -162,6 +164,9 @@ try {
             Enabled     = @($rules | Where-Object { $_.Enabled -eq 'True' }).Count
             Addresses   = $addr
             WuStart     = $(if ($wu) { [string]$wu.StartType } else { 'missing' })
+            WuStatus    = $(if ($wu) { [string]$wu.Status } else { 'missing' })
+            UsoStart    = $(if ($uso) { [string]$uso.StartType } else { 'missing' })
+            NoAutoUpdate = $(if ($au -and $au.PSObject.Properties['NoAutoUpdate']) { $au.NoAutoUpdate } else { $null })
             HiberOff    = ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power').HibernateEnabled -eq 0)
             HiberFile   = (Test-Path 'C:\hiberfil.sys')
             TaskFound   = [bool]$task
@@ -185,7 +190,10 @@ try {
         if (-not ($flat -contains 'LocalSubnet') -or -not (($flat -contains '100.64.0.0/10') -or ($flat -contains '100.64.0.0/255.192.0.0')) -or $flat.Count -ne 2) { $okAddr = $false }
     }
     Add-Result 'RDP firewall RemoteAddress = LocalSubnet + 100.64.0.0/10' $okAddr (($g.Addresses | ForEach-Object { @($_) -join '+' }) -join ' | ')
-    Add-Result 'wuauserv disabled' ($g.WuStart -eq 'Disabled') "StartType=$($g.WuStart)"
+    # Windows' update-health service (WaaSMedicSvc) puts wuauserv back to Manual, so its start type proves nothing.
+    # What keeps updates (and update reboots) away is the policy NoAutoUpdate=1 plus UsoSvc disabled; wuauserv may
+    # stay Manual but must not be running.
+    Add-Result 'Windows Update blocked (NoAutoUpdate=1, UsoSvc disabled, wuauserv not running)' ($g.NoAutoUpdate -eq 1 -and $g.UsoStart -in @('Disabled', 'missing') -and $g.WuStatus -ne 'Running') "NoAutoUpdate=$($g.NoAutoUpdate) UsoSvc=$($g.UsoStart) wuauserv=$($g.WuStart)/$($g.WuStatus)"
     Add-Result 'hibernate off' ($g.HiberOff -and -not $g.HiberFile) "HibernateEnabled=0:$($g.HiberOff) hiberfil.sys:$($g.HiberFile)"
     Add-Result 'startup task present (boot trigger, SYSTEM)' ($g.TaskFound -and $g.TaskTrigger -match 'BootTrigger' -and $g.TaskUser -match 'SYSTEM') "$($g.TaskTrigger) / $($g.TaskUser)"
     if ($withTs) { Add-Result 'Tailscale installed' ($g.TsInstalled -and $g.TsService) "exe=$($g.TsInstalled) service=$($g.TsService)" }
