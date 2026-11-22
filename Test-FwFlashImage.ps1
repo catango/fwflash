@@ -68,6 +68,7 @@ try {
     $win = @($parts | Where-Object { $_.GptType -ieq $winGuid }) | Select-Object -First 1
     Add-Check 'ESP, MSR and Windows partitions present, in this order' ($esp -and $msr -and $win -and $esp.Offset -lt $msr.Offset -and $msr.Offset -lt $win.Offset) (($parts | ForEach-Object { $_.Type }) -join ' | ')
     if (-not ($esp -and $msr -and $win)) { throw 'Layout is wrong, cannot continue.' }
+    Add-Check 'exactly one MSR (Initialize-Disk adds its own; it must be removed)' (@($parts | Where-Object { $_.GptType -ieq $msrGuid }).Count -eq 1) "$(@($parts | Where-Object { $_.GptType -ieq $msrGuid }).Count) found"
     Add-Check 'MSR is 128 MB' ($msr.Size -eq 128MB) "$([math]::Round($msr.Size / 1MB)) MB"
     Add-Check 'ESP is about 300 MB' ($esp.Size -ge 250MB -and $esp.Size -le 400MB) "$([math]::Round($esp.Size / 1MB)) MB"
 

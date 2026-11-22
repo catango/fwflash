@@ -424,6 +424,11 @@ function New-StickLayout {
     $esp = Get-FreeDriveLetter
     $win = Get-FreeDriveLetter -Exclude $esp
     Initialize-Disk -Number $DiskNumber -PartitionStyle GPT -ErrorAction Stop
+    # Initialize-Disk silently creates a 16 MB MSR as the FIRST partition (seen in CI). A GPT disk must have exactly
+    # one MSR and it belongs after the ESP, so remove the automatic one and create our own below.
+    foreach ($auto in @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue | Where-Object { [string]$_.Type -eq 'Reserved' })) {
+        Remove-Partition -DiskNumber $DiskNumber -PartitionNumber $auto.PartitionNumber -Confirm:$false
+    }
     $p1 = New-Partition -DiskNumber $DiskNumber -Size ($EspSizeMB * 1MB) -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -DriveLetter $esp
     # No volume label on the ESP: Rufus documents that a label can keep a Windows To Go stick from booting.
     Format-Volume -Partition $p1 -FileSystem FAT32 -Confirm:$false | Out-Null

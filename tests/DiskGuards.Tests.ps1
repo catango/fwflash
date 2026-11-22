@@ -156,3 +156,30 @@ Describe 'Hide-Secret' {
         Hide-Secret -Text 'abc' -Secret '', $null | Should -Be 'abc'
     }
 }
+
+Describe 'New-StickLayout' {
+    BeforeAll { Initialize-FwFlashStub }
+    BeforeEach {
+        Mock Initialize-Disk { }
+        # what Initialize-Disk really does on GPT: it adds a 16 MB MSR first
+        Mock Get-Partition { [pscustomobject]@{ PartitionNumber = 1; Type = 'Reserved'; Size = 16MB } }
+        Mock Remove-Partition { }
+        Mock New-Partition { [pscustomobject]@{ PartitionNumber = 9; DriveLetter = 'Z' } }
+        Mock Format-Volume { }
+    }
+    It 'removes the automatically created MSR before creating ESP, MSR and Windows partitions' {
+        $r = New-StickLayout -DiskNumber 3
+        Should -Invoke Initialize-Disk -Times 1 -Exactly
+        Should -Invoke Remove-Partition -Times 1 -Exactly -ParameterFilter { $PartitionNumber -eq 1 -and $DiskNumber -eq 3 }
+        Should -Invoke New-Partition -Times 3 -Exactly
+        Should -Invoke New-Partition -Times 1 -Exactly -ParameterFilter { $Size -eq 300MB -and $GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' }
+        Should -Invoke New-Partition -Times 1 -Exactly -ParameterFilter { $Size -eq 128MB -and $GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' }
+        Should -Invoke New-Partition -Times 1 -Exactly -ParameterFilter { $UseMaximumSize }
+        $r.Esp | Should -Not -Be $r.Windows
+    }
+    It 'formats the ESP as FAT32 without a label and Windows as NTFS' {
+        New-StickLayout -DiskNumber 3 | Out-Null
+        Should -Invoke Format-Volume -Times 1 -Exactly -ParameterFilter { $FileSystem -eq 'FAT32' -and -not $NewFileSystemLabel }
+        Should -Invoke Format-Volume -Times 1 -Exactly -ParameterFilter { $FileSystem -eq 'NTFS' }
+    }
+}

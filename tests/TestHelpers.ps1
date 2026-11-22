@@ -42,6 +42,7 @@ function Initialize-FwFlashStub {
         'Write-VolumeCache'          = 'DriveLetter'
         'New-VHD'                    = 'Path,SizeBytes,[switch]Dynamic'
         'Remove-PartitionAccessPath' = 'AccessPath,@InputObject'
+        'Remove-Partition'           = 'DiskNumber,PartitionNumber'
     }
     foreach ($name in $sig.Keys) {
         if (Get-Command $name -ErrorAction SilentlyContinue) { continue }
