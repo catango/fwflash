@@ -62,7 +62,6 @@
       <TimeZone>{{TIME_ZONE}}</TimeZone>
       <OOBE>
         <HideEULAPage>true</HideEULAPage>
-        <HideLocalAccountScreen>true</HideLocalAccountScreen>
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
         <ProtectYourPC>3</ProtectYourPC>
@@ -97,6 +96,13 @@
           <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Setup\firstlogon.ps1</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
+    </component>
+    <!-- No automatic BitLocker / device encryption (also set offline in the registry by the builder) -->
+    <component name="Microsoft-Windows-SecureStartup-FilterDriver" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"
+               xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"
+               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+      <PreventDeviceEncryption>true</PreventDeviceEncryption>
     </component>
   </settings>
 </unattend>

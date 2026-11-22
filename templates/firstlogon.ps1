@@ -234,7 +234,7 @@ if ($key -ne '' -and (Test-Path -LiteralPath $ts)) {
         }
         if ($state -ne 'Running') {
             $hn = Get-Cfg 'TailscaleHostname'
-            $upArgs = @('up', "--authkey=$key", '--unattended', '--reset')
+            $upArgs = @('up', "--auth-key=$key", '--unattended', '--reset', '--timeout=90s')
             if ($hn -ne '') { $upArgs += "--hostname=$hn" }
             & $ts @upArgs 2>&1 | ForEach-Object { $_ -replace [regex]::Escape($key), '********' } | Write-Output
         }
@@ -272,6 +272,18 @@ Invoke-Step 'Startup task registered' {
 Invoke-Step 'Startup script run once' {
     Start-Process -FilePath powershell.exe -Wait -WindowStyle Hidden `
         -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $startupScript
+}
+
+# ---- Diagnostics (no secrets) -----------------------------------------------------
+Invoke-Step 'Disk and BitLocker state logged' {
+    Get-Disk | Select-Object Number, FriendlyName, BusType, IsOffline, IsReadOnly, IsBoot | Format-Table -AutoSize | Out-String | Write-Output
+    & manage-bde.exe -status C: 2>&1 | Out-String | Write-Output
+}
+
+# ---- Clean up the answer file (Windows strips passwords from it; delete the rest) ---
+Invoke-Step 'unattend.xml removed from the image' {
+    Remove-Item -LiteralPath 'C:\Windows\Panther\unattend.xml' -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath 'C:\Windows\Panther\Unattend' -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Set-Content -LiteralPath $marker -Value (Get-Date -Format s)

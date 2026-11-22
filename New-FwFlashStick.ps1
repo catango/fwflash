@@ -418,14 +418,16 @@ function Find-InstallImage {
 }
 
 function New-StickLayout {
-    <# GPT: ESP (FAT32) + MSR + NTFS Windows partition. Returns the two drive letters. #>
+    <# GPT: ESP (FAT32, unlabeled) + 128 MB MSR + NTFS Windows partition - the order Rufus uses for
+       Windows To Go and Microsoft prescribes for GPT disks (docs/RESEARCH.md, item 1). #>
     param([Parameter(Mandatory = $true)][int]$DiskNumber, [int]$EspSizeMB = 300)
     $esp = Get-FreeDriveLetter
     $win = Get-FreeDriveLetter -Exclude $esp
     Initialize-Disk -Number $DiskNumber -PartitionStyle GPT -ErrorAction Stop
     $p1 = New-Partition -DiskNumber $DiskNumber -Size ($EspSizeMB * 1MB) -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -DriveLetter $esp
-    Format-Volume -Partition $p1 -FileSystem FAT32 -NewFileSystemLabel 'SYSTEM' -Confirm:$false | Out-Null
-    New-Partition -DiskNumber $DiskNumber -Size 16MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' | Out-Null
+    # No volume label on the ESP: Rufus documents that a label can keep a Windows To Go stick from booting.
+    Format-Volume -Partition $p1 -FileSystem FAT32 -Confirm:$false | Out-Null
+    New-Partition -DiskNumber $DiskNumber -Size 128MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' | Out-Null
     $p3 = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -DriveLetter $win
     Format-Volume -Partition $p3 -FileSystem NTFS -NewFileSystemLabel 'FWFLASH' -Confirm:$false | Out-Null
     return [pscustomobject]@{ Esp = $esp; Windows = $win }
@@ -438,6 +440,32 @@ function Invoke-NativeChecked {
     return $out
 }
 
+function Test-BcdbootOfflineSupport {
+    <# Newer bcdboot builds know /offline (needed to build a BCD for an image that is not the running OS). #>
+    return ((& bcdboot.exe /? 2>&1 | Out-String) -match '/offline')
+}
+
+function Install-BootFile {
+    <# Host bcdboot (as Rufus: the image's own bcdboot caused problems), UEFI only, never /bootex
+       (2023-CA boot files may not be accepted by a 2018 firmware), then disable WinRE like Rufus. #>
+    param([Parameter(Mandatory = $true)][string]$WindowsDrive, [Parameter(Mandatory = $true)][string]$EspDrive)
+    [void][System.IO.Directory]::CreateDirectory("${EspDrive}:\EFI\Microsoft\Boot")
+    $bcdArgs = @("${WindowsDrive}:\Windows", '/s', "${EspDrive}:", '/f', 'UEFI')
+    if (Test-BcdbootOfflineSupport) { $bcdArgs += '/offline' }
+    Invoke-NativeChecked -File bcdboot.exe -Arguments $bcdArgs | Out-Null
+    $fallback = "${EspDrive}:\EFI\Boot\bootx64.efi"
+    $mgr = "${EspDrive}:\EFI\Microsoft\Boot\bootmgfw.efi"
+    if (-not (Test-Path -LiteralPath $fallback)) {
+        # With /s no NVRAM entry is written; the firmware of a removable boot device needs the fallback path.
+        if (-not (Test-Path -LiteralPath $mgr)) { throw "bcdboot did not create $mgr" }
+        [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $fallback))
+        Copy-Item -LiteralPath $mgr -Destination $fallback -Force
+    }
+    $store = "${EspDrive}:\EFI\Microsoft\Boot\BCD"
+    if (-not (Test-Path -LiteralPath $store)) { throw "bcdboot did not create $store" }
+    Invoke-NativeChecked -File bcdedit.exe -Arguments @('/store', $store, '/set', '{default}', 'recoveryenabled', 'no') | Out-Null
+}
+
 function Set-OfflineImageTweak {
     <# Offline registry edits on the applied image (see docs/RESEARCH.md). #>
     param([Parameter(Mandatory = $true)][string]$WindowsDrive)
@@ -446,7 +474,13 @@ function Set-OfflineImageTweak {
     $key = 'HKLM\FWFLASH_OFFLINE'
     Invoke-NativeChecked -File reg.exe -Arguments @('load', $key, $hive) | Out-Null
     try {
-        # RESEARCH-PLACEHOLDER
+        # Internal disks stay online: client default SanPolicy 1 (OnlineAll). A DISM-applied image already has it;
+        # setting it explicitly also overrides SanPolicy 4 if a Rufus "Windows To Go" stick was built with
+        # "Prevent Windows To Go from accessing internal disks" ticked (-PostProcessOnly path).
+        # Offline hives have no CurrentControlSet -> ControlSet001.
+        Invoke-NativeChecked -File reg.exe -Arguments @('add', "$key\ControlSet001\Services\partmgr\Parameters", '/v', 'SanPolicy', '/t', 'REG_DWORD', '/d', '1', '/f') | Out-Null
+        # No automatic BitLocker / device encryption on first boot (also set in unattend.xml).
+        Invoke-NativeChecked -File reg.exe -Arguments @('add', "$key\ControlSet001\Control\BitLocker", '/v', 'PreventDeviceEncryption', '/t', 'REG_DWORD', '/d', '1', '/f') | Out-Null
     }
     finally {
         [gc]::Collect(); [gc]::WaitForPendingFinalizers()
@@ -631,9 +665,13 @@ try {
             Assert-SafeTargetDisk -Disk $fresh -HostDiskNumber $hostDisks -Force:$Force
             Clear-Disk -Number $fresh.Number -RemoveData -RemoveOEM -Confirm:$false
         }
-        Invoke-Planned 'Create GPT: EFI system partition 300 MB FAT32, MSR 16 MB, NTFS Windows partition (rest of disk)' {
-            $lay = New-StickLayout -DiskNumber $snapshot.Number
-            $script:Layout = $lay
+        Invoke-Planned 'Create GPT: EFI system partition 300 MB FAT32 (no label), MSR 128 MB, NTFS Windows partition (rest of disk)' {
+            $script:Layout = New-StickLayout -DiskNumber $snapshot.Number
+            $vol = Get-Volume -DriveLetter $script:Layout.Windows -ErrorAction SilentlyContinue
+            if ($vol -and [string]$vol.DriveType -eq 'Removable') {
+                Write-Warning ('This stick reports itself as REMOVABLE media. Windows may then run as a "portable OS" ' +
+                    '(no Store, no Reset) and flash sticks are often too slow for a usable system; a USB SSD is recommended (README).')
+            }
         }
         if (-not $WhatIfPreference) { $espDrive = $script:Layout.Esp; $windowsDrive = $script:Layout.Windows; $script:LettersToRelease = @($espDrive, $windowsDrive) }
     }
@@ -661,12 +699,12 @@ try {
         Invoke-Planned "Expand-WindowsImage '$Edition' (index $imageIndex) to the Windows partition" {
             Expand-WindowsImage -ImagePath $installImage -Index $imageIndex -ApplyPath "${windowsDrive}:\" -ErrorAction Stop | Out-Null
         }
-        Invoke-Planned 'bcdboot <W>:\Windows /s <ESP>: /f UEFI' {
-            Invoke-NativeChecked -File bcdboot.exe -Arguments @("${windowsDrive}:\Windows", '/s', "${espDrive}:", '/f', 'UEFI') | Out-Null
+        Invoke-Planned 'bcdboot <W>:\Windows /s <ESP>: /f UEFI [/offline], verify \EFI\Boot\bootx64.efi, bcdedit recoveryenabled no' {
+            Install-BootFile -WindowsDrive $windowsDrive -EspDrive $espDrive
         }
     }
 
-    Invoke-Planned 'Offline registry tweaks (see docs/RESEARCH.md)' { Set-OfflineImageTweak -WindowsDrive $windowsDrive }
+    Invoke-Planned 'Offline registry tweaks: partmgr SanPolicy=1 (internal disks online), BitLocker PreventDeviceEncryption=1' { Set-OfflineImageTweak -WindowsDrive $windowsDrive }
 
     # ---- inject ---------------------------------------------------------------------------
     $injected = New-Object System.Collections.Generic.List[string]
@@ -710,7 +748,7 @@ try {
     Write-Host "Target      : $targetLabel"
     if ($WhatIfPreference) { Write-Host 'Result      : WhatIf - all checks passed, nothing was written.' }
     else {
-        if ($espDrive) { Write-Host "Layout      : ESP ${espDrive}: (FAT32, 300 MB) | MSR 16 MB | Windows ${windowsDrive}: (NTFS)" }
+        if ($espDrive) { Write-Host "Layout      : ESP ${espDrive}: (FAT32, 300 MB) | MSR 128 MB | Windows ${windowsDrive}: (NTFS)" }
         else { Write-Host "Volume      : Windows ${windowsDrive}: (existing, not re-imaged)" }
         Write-Host "Injected    : $($injected -join ', ')"
     }

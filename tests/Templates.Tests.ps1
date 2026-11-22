@@ -79,6 +79,21 @@ Describe 'templates/unattend.xml' {
         $out = Expand-Template -Template $script:Xml -Values (New-XmlValues 'x') -Escape Xml
         @(Get-TemplatePlaceholder -Text $out).Count | Should -Be 0
     }
+    It 'prevents automatic device encryption (oobeSystem) and has no Server-only or discouraged settings' {
+        $doc = [xml]$script:Xml
+        $ns = New-Object System.Xml.XmlNamespaceManager $doc.NameTable
+        $ns.AddNamespace('u', 'urn:schemas-microsoft-com:unattend')
+        $doc.SelectSingleNode("//u:settings[@pass='oobeSystem']/u:component[@name='Microsoft-Windows-SecureStartup-FilterDriver']/u:PreventDeviceEncryption", $ns).InnerText | Should -Be 'true'
+        $script:Xml | Should -Not -Match 'SkipMachineOOBE|SkipUserOOBE|HideLocalAccountScreen'
+        # SanPolicy is only valid in offlineServicing, so it must not be in this first-boot file
+        $script:Xml | Should -Not -Match 'SanPolicy'
+    }
+    It 'skips the OOBE pages it can skip' {
+        foreach ($t in 'HideEULAPage', 'HideOnlineAccountScreens', 'HideWirelessSetupInOOBE') {
+            $script:Xml | Should -Match "<$t>true</$t>"
+        }
+        $script:Xml | Should -Match '<ProtectYourPC>3</ProtectYourPC>'
+    }
     It 'contains the RDP firewall group and the first-logon command' {
         $script:Xml | Should -Match ([regex]::Escape('@FirewallAPI.dll,-28752'))
         $script:Xml | Should -Match ([regex]::Escape('C:\Setup\firstlogon.ps1'))
