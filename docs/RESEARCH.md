@@ -738,3 +738,36 @@ agent's and have not been independently re-verified, and **nothing here has been
 | 3 BitLocker | Offline `ControlSet001\Control\BitLocker\PreventDeviceEncryption = 1` **and** `Microsoft-Windows-SecureStartup-FilterDriver/PreventDeviceEncryption = true` (oobeSystem). `manage-bde -status C:` is logged at first logon. | none |
 | 4 OOBE | `LocalAccounts` + AutoLogon (`LogonCount 1`) + `HideEULAPage`, `HideOnlineAccountScreens`, `HideWirelessSetupInOOBE`, `ProtectYourPC=3`, International-Core in `oobeSystem`. Not used: `SkipMachineOOBE`, `HideLocalAccountScreen`. Answer file deleted at the end of first logon. | `BypassNRO` insurance **not** added (with `LocalAccounts` it should be unnecessary; add it to a specialize `RunSynchronous` if the network page ever appears). Whether this fully skips OOBE on Pro 24H2/25H2 is **not guaranteed** – the VHDX test is the check. |
 | 5 Tailscale | MSI properties `TS_UNATTENDEDMODE=always TS_ALLOWINCOMINGCONNECTIONS=always TS_INSTALLUPDATES=never TS_NOLAUNCH=yes` (all four confirmed, values per kb 1189); Authenticode check of the MSI on the build PC; startup task: `tailscale up --auth-key=... --unattended --reset --timeout=90s [--hostname=...]` only when `BackendState` is not `Running`. | `TS_INSTALLUPDATES=never` kept as in the task (research sample used `always`). The MSI is not downloaded by the tool (the operator supplies it; URL and `?mode=json` discovery documented above). Key is not passed via `file:`; it stays in `fwflash.config.json` because the startup task may need to re-join after a reboot (see issue #16849). |
+
+---
+
+## 6. HP ProDesk 600 G4 Desktop Mini: BIOS and component firmware from Windows
+
+Research agent report (2026-11-22). Items marked **[checked]** were re-fetched by the main author directly from HP
+(`sp156656.cva`, `83EF.xml`); everything else is the research agent's and is marked CONFIRMED (seen in a source) or
+UNVERIFIED. **Nothing here has been run on a real ProDesk.**
+
+### 6.1 Platform and package
+
+* **[checked]** System board ID **83EF** = "HP ProDesk 600 G4 DM" (shared with "HP MP9 G4 Retail System"; the Retail System also lists 0x8A39). BIOS family **Q22** (not Q07 = 600 G4 SFF, not Q21 = EliteDesk 800 G4 DM).
+* **[checked]** SoftPaq **sp156656** "HP Firmware Pack (Q22)", BIOS **02.30.00**, 2025-01 (supersedes sp155498), Win10/11.
+  `https://ftp.hp.com/pub/softpaq/sp156501-157000/sp156656.exe` (18,469,304 bytes), SHA256 `AE11FA3337DD8BDD6665053B35099B513E5DC40263DBE32A4FB1DFDD049FD128` (from the CVA; the agent also hashed the download).
+* **[checked]** The pack also carries ME 12.0.96.2562, SIO 7.9.54, VBIOS/GOP, USB-C PD 6.8.0 and PXE ROMs. No separate I219 firmware appears in this pack (CONFIRMED by the agent's reading of the CVA/HTML). Intel ME and I219 SoftPaqs on HP's FTP are drivers, not firmware: a separate firmware flash for them is not worthwhile.
+* **[checked]** HP's BIOS release list `https://ftp.hp.com/pub/pcbios/83EF/83EF.xml` is newer: **02.35.00 (2026-07-28)**, 02.34.01, 02.33.00, 02.32.00. Raw image `.../pcbios/83EF/Q22_023500.bin`, SHA256 `b820d483...ee0ed` (the agent hashed the download and it matches the XML). **No SoftPaq number for 02.35.00 could be found**, and whether the older `HpFirmwareUpdRec64.exe` from sp156656 accepts the newer `.bin` is UNVERIFIED. The meaning of the XML attributes `RB` and `L` is UNVERIFIED.
+* Resolving platform ID to a package needs **no CMSL**: `https://ftp.hp.com/pub/pcbios/<SYSID>/<SYSID>.xml` (version, date, .bin name, SHA256) and the per-SoftPaq `spNNNNNN.cva` (SysIds, silent command, return codes, SHA256) are plain HTTP.
+
+### 6.2 Silent BIOS flash
+
+* **[checked]** CVA: `SilentInstall="HpFirmwareUpdRec.exe" -s -b -r`, `SystemMustBeRebooted=1`.
+* **[checked]** Return codes: 3010 success, reboot needed; 282 same version; 273 older than current (needs `-a`); 259 internal failure; 1602 dependency failure; 3011 rollback OK; 3012 rollback failed; 290 BitLocker on and silent mode; 128 setup-password mismatch.
+* Forum reports only (UNVERIFIED): `-r` suppresses the reboot, `-a` overrides the version check, `-p<file>` is the password file, `-b` was needed in task sequences (meaning unknown). `HpFirmwareUpdRec64.exe /?` is the only authoritative switch list: **run it on the target and keep the output.**
+* The flash is applied at the next reboot; the image is staged on the ESP of the running OS (forum report). HP recommends an ESP of at least 300 MB: the builder's 300 MB ESP meets that exactly.
+* **Biggest unverified risk: running the flash from a Windows-To-Go style stick.** The staging area is then the stick's ESP and the stick must remain the first boot device until the flash completes. No HP statement either way. Test on a non-critical unit first.
+* BitLocker is off on this stick by design (code 290 would otherwise refuse). Secure Boot notes could not be fetched from HP.
+
+### 6.3 Other tools
+
+* **HP Image Assistant** 5.3.7 (sp174326): `/Operation:Analyze /Action:List /Silent /ReportFolder:..`, `/Action:Download /SoftpaqDownloadFolder:..`. The user guide PDF was not readable, so the exact `/Category:` syntax, offline use (`/ReferenceFile`) and the exit-code table are UNVERIFIED. A forum user reported a misspelled switch leading to an unwanted BIOS install. It contacts HP's cloud by default, so it is **not used** here; the CVA/XML route is simpler and verifiable.
+* **BIOS Configuration Utility** 4.0.33.1 (sp143621): `/get:file` exports, `/set:file` imports. Whether settings survive a flash on this platform is UNVERIFIED: export before, diff after.
+* **Recovery** (agent's reading of HP's desktop BIOS-recovery article, page itself timed out): power off, hold Windows+B, press power 2-3 s, keep holding about 40 s until the BIOS update screen. A USB recovery key made on another PC is also supported. Windows+V is a notebook key, not for this desktop. Whether the 600 G4 DM has Sure Start is UNVERIFIED.
+* **Power loss**: nothing from HP; use a UPS and do not power off or reboot during the flash.
