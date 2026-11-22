@@ -165,7 +165,8 @@ Describe 'New-StickLayout' {
         Mock Get-Partition { [pscustomobject]@{ PartitionNumber = 1; Type = 'Reserved'; Size = 16MB } }
         Mock Remove-Partition { }
         Mock New-Partition { [pscustomobject]@{ PartitionNumber = 9; DriveLetter = 'Z' } }
-        Mock Format-Volume { }
+        # real Format-Volume types -Partition as CimInstance; accept the mocked partition objects
+        Mock Format-Volume -RemoveParameterType 'Partition' { }
     }
     It 'removes the automatically created MSR before creating ESP, MSR and Windows partitions' {
         $r = New-StickLayout -DiskNumber 3
