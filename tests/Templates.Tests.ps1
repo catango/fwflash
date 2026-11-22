@@ -146,3 +146,20 @@ Describe 'templates/firstlogon.ps1' {
         $script:Ps | Should -Match 'ip\.txt'
     }
 }
+
+Describe 'templates/fwupdate.ps1 (HP firmware runner)' {
+    It 'parses as PowerShell and has no template placeholders' {
+        $path = Join-Path $script:TemplateDir 'fwupdate.ps1'
+        $tokens = $null; $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
+        $errs | Should -BeNullOrEmpty
+        (Get-Content -LiteralPath $path -Raw) | Should -Not -Match '\{\{[A-Za-z0-9_]+\}\}'
+    }
+    It 'is ASCII only (Windows PowerShell 5.1 reads BOM-less files as ANSI)' {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $script:TemplateDir 'fwupdate.ps1'))
+        @($bytes | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+    It 'passes the builder''s own PowerShell validation' {
+        { Test-RenderedPowerShell -Text (Get-Content -LiteralPath (Join-Path $script:TemplateDir 'fwupdate.ps1') -Raw) } | Should -Not -Throw
+    }
+}

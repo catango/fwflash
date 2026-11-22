@@ -129,6 +129,7 @@ Describe 'builder control flow (mocked)' {
         Set-Content (Join-Path $dir 'manifest.json') '{}'
         $out = & $script:Builder @script:common -TargetDiskNumber 3 -WhatIf -HpFirmwareDir $dir 6>&1 | Out-String
         $out | Should -Match 'What if: Copy HP firmware payload'
+        $out | Should -Match 'fwupdate\.ps1'
         Should -Invoke Clear-Disk -Times 0 -Exactly
     }
     It 'rejects a short admin password' {

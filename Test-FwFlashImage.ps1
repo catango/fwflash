@@ -10,6 +10,7 @@
       * \Windows\Panther\unattend.xml: well-formed, no {{placeholders}}, PreventDeviceEncryption, computer name,
         HideOnlineAccountScreens, AutoLogon
       * \Setup\firstlogon.ps1 parses as PowerShell and has no {{placeholders}}
+      * if \Setup\HpFirmware exists: manifest.json valid, every file matches its SHA256, fwupdate.ps1 parses
       * \Setup\BUILDINFO.txt exists and contains none of the given secrets
     Prints a PASS/FAIL table (and a GitHub step summary when run in Actions); exit code 1 on any FAIL.
     This is the check CI runs on GitHub-hosted runners, where Hyper-V is usually not available.
@@ -130,6 +131,31 @@ try {
         [void][System.Management.Automation.Language.Parser]::ParseFile($fl, [ref]$tokens, [ref]$errs)
         Add-Check 'firstlogon.ps1 parses as PowerShell' (-not $errs -or $errs.Count -eq 0) $(if ($errs) { $errs[0].Message } else { '' })
         Add-Check 'firstlogon.ps1: no {{placeholders}} left' ((Get-Content -LiteralPath $fl -Raw) -notmatch '\{\{[A-Za-z0-9_]+\}\}') ''
+    }
+    # ---- optional HP firmware payload (only when the stick was built with -HpFirmwareDir) ----
+    $hp = "${W}:\Setup\HpFirmware"
+    if (Test-Path -LiteralPath $hp) {
+        $mf = Join-Path $hp 'manifest.json'
+        $okManifest = $false; $man = $null
+        if (Test-Path -LiteralPath $mf) { try { $man = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json; $okManifest = ($man.schema -eq 1 -and $man.bios.flashDir) } catch { $okManifest = $false } }
+        Add-Check 'HpFirmware: manifest.json valid' $okManifest ''
+        if ($okManifest) {
+            $bad = @()
+            foreach ($f in @($man.bios.files)) {
+                $fp = Join-Path (Join-Path $hp ($man.bios.flashDir -replace '/', '\')) $f.name
+                if (-not (Test-Path -LiteralPath $fp)) { $bad += "missing $($f.name)"; continue }
+                if ((Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash -ne ([string]$f.sha256).ToUpperInvariant()) { $bad += "hash $($f.name)" }
+            }
+            Add-Check 'HpFirmware: every file matches the manifest SHA256' ($bad.Count -eq 0) ($bad -join '; ')
+            Add-Check "HpFirmware: platform $($man.platformId), BIOS $($man.bios.version)" $true ''
+        }
+        $fw = "${W}:\Setup\fwupdate.ps1"
+        Add-Check 'fwupdate.ps1 present' (Test-Path -LiteralPath $fw) ''
+        if (Test-Path -LiteralPath $fw) {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($fw, [ref]$tokens, [ref]$errs)
+            Add-Check 'fwupdate.ps1 parses as PowerShell' (-not $errs -or $errs.Count -eq 0) $(if ($errs) { $errs[0].Message } else { '' })
+        }
     }
     $bi = "${W}:\Setup\BUILDINFO.txt"
     Add-Check 'BUILDINFO.txt present' (Test-Path -LiteralPath $bi) ''

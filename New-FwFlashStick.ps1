@@ -538,7 +538,9 @@ try {
     if (-not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) { throw "ISO not found: $IsoPath" }
     $isoFull = (Resolve-Path -LiteralPath $IsoPath).ProviderPath
     $templateDir = Join-Path $PSScriptRoot 'templates'
-    foreach ($t in 'unattend.xml', 'firstlogon.ps1') {
+    $requiredTemplates = @('unattend.xml', 'firstlogon.ps1')
+    if ($HpFirmwareDir) { $requiredTemplates += 'fwupdate.ps1' }
+    foreach ($t in $requiredTemplates) {
         if (-not (Test-Path -LiteralPath (Join-Path $templateDir $t))) { throw "Template missing: $(Join-Path $templateDir $t)" }
     }
     if ($PayloadDir -and -not (Test-Path -LiteralPath $PayloadDir -PathType Container)) { throw "PayloadDir not found: $PayloadDir" }
@@ -593,6 +595,12 @@ try {
     $renderedFirstLogon = Join-Path $script:TempDir 'firstlogon.ps1'
     Write-FileText -Path $renderedUnattend -Text $unattendText -Bom $false
     Write-FileText -Path $renderedFirstLogon -Text $firstLogonText -Bom $true
+    if ($HpFirmwareDir) {
+        $fwUpdateText = Get-Content -LiteralPath (Join-Path $templateDir 'fwupdate.ps1') -Raw -Encoding UTF8
+        Test-RenderedPowerShell -Text $fwUpdateText     # the runner has no placeholders; this checks that it parses
+        $renderedFwUpdate = Join-Path $script:TempDir 'fwupdate.ps1'
+        Write-FileText -Path $renderedFwUpdate -Text $fwUpdateText -Bom $true
+    }
     Write-Host 'Templates rendered and validated (XML well-formed, PowerShell parses, no placeholders left).'
 
     $hostDisks = @(Get-HostDiskNumber -Path @($isoFull, $PayloadDir, $HpFirmwareDir, $TailscaleMsiPath, $PSScriptRoot, $script:TempDir))
@@ -743,12 +751,13 @@ try {
         $injected.Add('\Setup\DiskMaster\*')
     }
     if ($HpFirmwareDir) {
-        Invoke-Planned "Copy HP firmware payload '$HpFirmwareDir' to \Setup\HpFirmware\" {
+        Invoke-Planned "Copy HP firmware payload '$HpFirmwareDir' to \Setup\HpFirmware\ and write \Setup\fwupdate.ps1" {
             $dst = "${windowsDrive}:\Setup\HpFirmware"
             New-Item -ItemType Directory -Path $dst -Force | Out-Null
             Copy-Item -Path (Join-Path $HpFirmwareDir '*') -Destination $dst -Recurse -Force
+            Copy-Item -LiteralPath $renderedFwUpdate -Destination "${windowsDrive}:\Setup\fwupdate.ps1" -Force -ErrorAction Stop
         }
-        $injected.Add('\Setup\HpFirmware\*')
+        $injected.Add('\Setup\HpFirmware\*'); $injected.Add('\Setup\fwupdate.ps1')
     }
     $buildInfo = @(
         'FWFLASH build information (contains no secrets)'
