@@ -34,6 +34,10 @@
     Tailscale MSI (required with -TailscaleAuthKey).
 .PARAMETER TimeoutMinutes
     How long to wait for C:\Setup\ip.txt (default 30).
+.PARAMETER ExistingVhdx
+    Use this already built VHDX (built by New-FwFlashStick.ps1 with the SAME -AdminPassword) instead of
+    building one; it is not deleted afterwards. The first boot modifies it, so verify it offline first
+    (Test-FwFlashImage.ps1).
 .PARAMETER KeepVm
     Keep the VM and VHDX after the test (for debugging).
 .EXAMPLE
@@ -41,6 +45,7 @@
 .NOTES
     Requires Windows 10/11 Pro with the Hyper-V feature, elevated PowerShell 5.1+.
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Throw-away random test password for a throw-away VM')]
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$IsoPath,
@@ -51,6 +56,7 @@ param(
     [securestring]$TailscaleAuthKey,
     [string]$TailscaleMsiPath,
     [ValidateRange(5, 240)][int]$TimeoutMinutes = 30,
+    [string]$ExistingVhdx,
     [switch]$KeepVm
 )
 
@@ -81,6 +87,10 @@ $builder = Join-Path $PSScriptRoot 'New-FwFlashStick.ps1'
 $stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $vmName  = "fwflash-test-$stamp"
 $vhdx    = Join-Path $WorkDir "$vmName.vhdx"
+if ($ExistingVhdx) {
+    if (-not $AdminPassword) { throw '-ExistingVhdx needs the -AdminPassword that image was built with.' }
+    $vhdx = (Resolve-Path -LiteralPath $ExistingVhdx).ProviderPath
+}
 $adminUser = 'fwadmin'
 
 # Random password containing XML/PowerShell-special characters on purpose.
@@ -105,11 +115,14 @@ try {
     [void](New-Item -ItemType Directory -Path $WorkDir -Force)
 
     # ---- 1. build the VHDX with the real tool ----------------------------------------------
-    Write-Host "Building VHDX $vhdx ..."
-    $buildArgs = @{ IsoPath = $IsoPath; Edition = $Edition; VhdxPath = $vhdx; AdminUser = $adminUser
-                    AdminPassword = $securePw; Confirm = $false }
-    if ($TailscaleAuthKey) { $buildArgs.TailscaleAuthKey = $TailscaleAuthKey; $buildArgs.TailscaleMsiPath = $TailscaleMsiPath }
-    & $builder @buildArgs
+    if ($ExistingVhdx) { Write-Host "Using existing VHDX $vhdx" }
+    else {
+        Write-Host "Building VHDX $vhdx ..."
+        $buildArgs = @{ IsoPath = $IsoPath; Edition = $Edition; VhdxPath = $vhdx; AdminUser = $adminUser
+                        AdminPassword = $securePw; Confirm = $false }
+        if ($TailscaleAuthKey) { $buildArgs.TailscaleAuthKey = $TailscaleAuthKey; $buildArgs.TailscaleMsiPath = $TailscaleMsiPath }
+        & $builder @buildArgs
+    }
 
     # ---- 2. VM -----------------------------------------------------------------------------
     Write-Host "Creating VM $vmName ..."
@@ -187,7 +200,7 @@ finally {
             Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
             Remove-VM -Name $vmName -Force -ErrorAction SilentlyContinue
         }
-        if (Test-Path -LiteralPath $vhdx) {
+        if (-not $ExistingVhdx -and (Test-Path -LiteralPath $vhdx)) {
             try { Dismount-DiskImage -ImagePath $vhdx -ErrorAction SilentlyContinue | Out-Null } catch { }
             Remove-Item -LiteralPath $vhdx -Force -ErrorAction SilentlyContinue
         }

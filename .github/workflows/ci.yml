@@ -1,0 +1,250 @@
+# CI for the FWFLASH stick builder.
+#
+#   lint     parse + PSScriptAnalyzer (incl. Windows PowerShell 5.1 syntax compatibility)
+#   unit     Pester 5 on Windows PowerShell 5.1, pwsh on Windows and pwsh on Linux
+#   image    builds a real VHDX from YOUR Windows ISO with the tool, verifies it offline and - only where Hyper-V
+#            is available - boots it in a Gen2 VM and checks the unattended configuration
+#   release  on a v* tag: publishes the tested tool as a ZIP with SHA256SUMS (no image, no secrets)
+#
+# The ISO is never stored in the repo: set the secret ISO_URL and the variable ISO_SHA256 (see docs/CI.md).
+# No password or Tailscale key is ever given to this workflow; the image job uses a random throw-away password.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PESTER_VERSION: '5.7.1'
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse and analyze
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $files = Get-ChildItem -Recurse -Include *.ps1, *.psd1 -File | Where-Object FullName -notmatch '[\\/]\.git[\\/]'
+          foreach ($f in $files) {
+            $e = $null; $t = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$t, [ref]$e)
+            if ($e) { $e | ForEach-Object { Write-Host "::error file=$($f.Name),line=$($_.Extent.StartLineNumber)::$($_.Message)" }; $script:bad = $true }
+          }
+          if ($script:bad) { exit 1 }
+          $skip = 'PSAvoidUsingConvertToSecureStringWithPlainText', 'PSAvoidUsingInvokeExpression', 'PSAvoidUsingPlainTextForPassword'
+          # product code: strict (the one deliberate test-password use carries a SuppressMessage attribute)
+          $r = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1 |
+                 Where-Object { $_.ScriptPath -notmatch '[\\/]tests[\\/]' })
+          # tests: fixtures legitimately use plaintext passwords / Invoke-Expression
+          $r += @(Invoke-ScriptAnalyzer -Path ./tests -Recurse -Settings ./PSScriptAnalyzerSettings.psd1 -ExcludeRule $skip)
+          $r | Format-Table Severity, RuleName, ScriptName, Line, Message -AutoSize -Wrap | Out-String -Width 200 | Write-Host
+          if ($r.Count -gt 0) { exit 1 }
+
+  unit:
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: ps51-windows, os: windows-latest, shell: powershell }
+          - { id: pwsh-windows, os: windows-latest, shell: pwsh }
+          - { id: pwsh-linux,   os: ubuntu-latest,  shell: pwsh }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pester ${{ env.PESTER_VERSION }}
+        run: |
+          Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Force -SkipPublisherCheck -Scope CurrentUser
+      - name: Run Pester
+        run: |
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          $PSVersionTable.PSVersion
+          $c = New-PesterConfiguration
+          $c.Run.Path = 'tests'
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          $c.TestResult.Enabled = $true
+          $c.TestResult.OutputPath = 'pester-${{ matrix.id }}.xml'
+          Invoke-Pester -Configuration $c
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pester-${{ matrix.id }}
+          path: pester-${{ matrix.id }}.xml
+          retention-days: 14
+
+  image:
+    needs: unit
+    # Hosted runners usually have no Hyper-V. To also run the VM boot test, register a self-hosted Windows runner
+    # with Hyper-V and put its (single) label into the repository variable IMAGE_TEST_RUNNER.
+    runs-on: ${{ vars.IMAGE_TEST_RUNNER || 'windows-latest' }}
+    timeout-minutes: 120
+    outputs:
+      built: ${{ steps.result.outputs.built }}
+      boot_test: ${{ steps.result.outputs.boot_test }}
+      iso_sha256: ${{ steps.gate.outputs.iso_sha256 }}
+    defaults:
+      run:
+        shell: powershell
+    env:
+      ISO_URL: ${{ secrets.ISO_URL }}
+      ISO_SHA256: ${{ vars.ISO_SHA256 }}
+      ISO_EDITION: ${{ vars.ISO_EDITION || 'Windows 11 Pro' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate (ISO configured?)
+        id: gate
+        run: |
+          function Set-Output($k, $v) { [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
+          if ([string]::IsNullOrWhiteSpace($env:ISO_URL) -or [string]::IsNullOrWhiteSpace($env:ISO_SHA256)) {
+            Set-Output enabled false; Set-Output iso_sha256 ''
+            Write-Host '::notice title=Image test skipped::Set the secret ISO_URL and the variable ISO_SHA256 to build and verify an image (docs/CI.md).'
+          }
+          else { Set-Output enabled true; Set-Output iso_sha256 $env:ISO_SHA256.Trim().ToLower() }
+
+      - name: Restore ISO cache
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\iso
+          key: iso-${{ vars.ISO_SHA256 }}
+
+      - name: Download and verify ISO
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'iso'
+          [void](New-Item -ItemType Directory -Path $dir -Force)
+          $iso = Join-Path $dir 'windows.iso'
+          if (-not (Test-Path $iso)) {
+            & curl.exe --location --fail --silent --show-error --retry 3 --retry-delay 10 --output $iso $env:ISO_URL
+            if ($LASTEXITCODE -ne 0) { throw 'ISO download failed (check the secret ISO_URL / expiry of the SAS link)' }
+          }
+          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $iso).Hash
+          if ($h -ine $env:ISO_SHA256.Trim()) { Remove-Item $iso -Force; throw "ISO SHA256 mismatch: got $h" }
+          Write-Host "ISO ok: $([math]::Round((Get-Item $iso).Length / 1GB, 2)) GB, sha256 $h"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_ISO=$iso`n")
+
+      - name: Generate throw-away test password
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          $b = New-Object byte[] 12
+          [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+          # contains XML/PowerShell special characters on purpose (exercises escaping)
+          $pw = 'Aa1<&>' + (([Convert]::ToBase64String($b)) -replace '[^A-Za-z0-9]', 'x')
+          Write-Host "::add-mask::$pw"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_PW=$pw`n")
+
+      - name: Build VHDX with the tool (Windows PowerShell 5.1)
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          $vhdx = Join-Path $env:RUNNER_TEMP 'fwflash-ci.vhdx'
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_VHDX=$vhdx`n")
+          $secure = ConvertTo-SecureString $env:FW_PW -AsPlainText -Force
+          $PSVersionTable.PSVersion
+          .\New-FwFlashStick.ps1 -IsoPath $env:FW_ISO -Edition $env:ISO_EDITION -VhdxPath $vhdx -AdminPassword $secure -Confirm:$false
+
+      - name: Verify the image offline
+        if: steps.gate.outputs.enabled == 'true'
+        run: .\Test-FwFlashImage.ps1 -VhdxPath $env:FW_VHDX -MustNotContain $env:FW_PW
+
+      - name: Boot the image in Hyper-V (only if available)
+        id: boot
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          function Set-Output($k, $v) { [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
+          $hv = $false
+          if (Get-Command New-VM -ErrorAction SilentlyContinue) {
+            try { $hv = ((Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -ErrorAction Stop).State -eq 'Enabled') } catch { $hv = $false }
+          }
+          if ($hv -and -not (Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)) {
+            Write-Host '::warning::Hyper-V is enabled but there is no "Default Switch".'
+            $hv = $false
+          }
+          if (-not $hv) {
+            Set-Output boot_test skipped
+            Write-Host '::notice title=Boot test skipped::No usable Hyper-V on this runner. Use a self-hosted Windows runner with Hyper-V (docs/CI.md). The offline verification above still ran.'
+            exit 0
+          }
+          $secure = ConvertTo-SecureString $env:FW_PW -AsPlainText -Force
+          .\Test-FwFlashVhdx.ps1 -IsoPath $env:FW_ISO -ExistingVhdx $env:FW_VHDX -AdminPassword $secure -TimeoutMinutes 40
+          if ($LASTEXITCODE -ne 0) { Set-Output boot_test failed; exit 1 }
+          Set-Output boot_test passed
+
+      - name: Result
+        id: result
+        if: always()
+        run: |
+          function Set-Output($k, $v) { [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
+          $built = if ('${{ steps.gate.outputs.enabled }}' -eq 'true' -and '${{ job.status }}' -eq 'success') { 'true' } else { 'false' }
+          Set-Output built $built
+          $bt = '${{ steps.boot.outputs.boot_test }}'
+          if (-not $bt) { $bt = 'skipped' }
+          Set-Output boot_test $bt
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if ($env:FW_VHDX) { try { Dismount-DiskImage -ImagePath $env:FW_VHDX -ErrorAction SilentlyContinue | Out-Null } catch { } }
+          if (Get-Command Get-VM -ErrorAction SilentlyContinue) {
+            Get-VM -Name 'fwflash-test-*' -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM $_ -Force -ErrorAction SilentlyContinue }
+          }
+          if ($env:FW_VHDX) { Remove-Item -LiteralPath $env:FW_VHDX -Force -ErrorAction SilentlyContinue }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && !failure() && !cancelled()
+    needs: [unit, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package the tested tool
+        env:
+          TAG: ${{ github.ref_name }}
+          IMAGE_BUILT: ${{ needs.image.outputs.built }}
+          BOOT_TEST: ${{ needs.image.outputs.boot_test }}
+          ISO_SHA256: ${{ needs.image.outputs.iso_sha256 }}
+        run: |
+          set -euo pipefail
+          zip="fwflash-${TAG}.zip"
+          git archive --format=zip --prefix="fwflash-${TAG}/" -o "$zip" HEAD -- . ':(exclude).github'
+          sha256sum "$zip" > SHA256SUMS
+          {
+            echo "Tested tool for building the FWFLASH stick (no image, no secrets inside)."
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Pester (PowerShell 5.1, pwsh, Linux) | passed |"
+            if [ "$IMAGE_BUILT" = "true" ]; then
+              echo "| Image built from ISO sha256 \`${ISO_SHA256}\` and verified offline | passed |"
+            else
+              echo "| Image built and verified offline | **not run** (no ISO configured in CI) |"
+            fi
+            echo "| Hyper-V boot test | ${BOOT_TEST} |"
+            echo
+            echo "Verify: \`sha256sum -c SHA256SUMS\` (Windows: \`Get-FileHash fwflash-${TAG}.zip\`). Then follow README.md / docs/TESTING.md."
+          } > notes.md
+          cat notes.md
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" "fwflash-${TAG}.zip" SHA256SUMS --title "$TAG" --notes-file notes.md

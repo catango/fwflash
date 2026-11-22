@@ -20,6 +20,8 @@ running Proxmox VE. Automating DiskMaster / flashing / anything on the Proxmox s
 | `templates/unattend.xml`, `templates/firstlogon.ps1` | templates with `{{PLACEHOLDER}}`s |
 | `tests/*.Tests.ps1` | Pester 5 tests |
 | `docs/RESEARCH.md` | findings and sources behind the design |
+| `Test-FwFlashImage.ps1` | offline verification of a built VHDX (layout, boot files, registry, rendered files) |
+| `.github/workflows/ci.yml`, `docs/CI.md` | automated lint/test/build/release |
 
 ## Prerequisites
 
@@ -50,6 +52,8 @@ Secrets (`-AdminPassword`, `-TailscaleAuthKey`) are `SecureString` only and are 
 `BUILDINFO.txt`. **The finished stick holds both in plaintext** (`C:\Setup\firstlogon.ps1`,
 `C:\Setup\fwflash.config.json`) – see [Cleanup](#cleanup).
 
+> **CI:** GitHub Actions lint, Pester (5.1 + pwsh), image build + offline verification and optional Hyper-V boot test, tagged releases: [docs/CI.md](docs/CI.md).
+>
 > **Step-by-step test plan for a Windows 11 PC + external USB SSD: [docs/TESTING.md](docs/TESTING.md).**
 
 ## Build (path A: this tool does everything)
