@@ -63,6 +63,9 @@
     Optional ntfy.sh topic that receives the IP summary after boot.
 .PARAMETER PayloadDir
     Folder (DiskMaster ZIP, firmware file ...) copied to \Setup\DiskMaster\.
+.PARAMETER HpFirmwareDir
+    Folder produced by Get-HpFirmwarePayload.ps1 (BIOS / firmware packages plus manifest.json), copied to
+    \Setup\HpFirmware\. The stick's fwupdate.ps1 reads it; nothing is flashed automatically.
 .PARAMETER Force
     Relaxes the disk SIZE window only (8 GB minimum, no maximum). Never the other checks.
 .EXAMPLE
@@ -134,6 +137,8 @@ param(
     [string]$NtfyTopic,
 
     [string]$PayloadDir,
+
+    [string]$HpFirmwareDir,
 
     [switch]$Force
 )
@@ -537,6 +542,12 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $templateDir $t))) { throw "Template missing: $(Join-Path $templateDir $t)" }
     }
     if ($PayloadDir -and -not (Test-Path -LiteralPath $PayloadDir -PathType Container)) { throw "PayloadDir not found: $PayloadDir" }
+    if ($HpFirmwareDir) {
+        if (-not (Test-Path -LiteralPath $HpFirmwareDir -PathType Container)) { throw "HpFirmwareDir not found: $HpFirmwareDir" }
+        if (-not (Test-Path -LiteralPath (Join-Path $HpFirmwareDir 'manifest.json') -PathType Leaf)) {
+            throw "HpFirmwareDir has no manifest.json (create it with Get-HpFirmwarePayload.ps1): $HpFirmwareDir"
+        }
+    }
     if (-not $InputLocale) { $InputLocale = $Locale }
 
     if ($AdminPassword) { $adminPlain = ConvertFrom-SecureStringPlain $AdminPassword }
@@ -584,7 +595,7 @@ try {
     Write-FileText -Path $renderedFirstLogon -Text $firstLogonText -Bom $true
     Write-Host 'Templates rendered and validated (XML well-formed, PowerShell parses, no placeholders left).'
 
-    $hostDisks = @(Get-HostDiskNumber -Path @($isoFull, $PayloadDir, $TailscaleMsiPath, $PSScriptRoot, $script:TempDir))
+    $hostDisks = @(Get-HostDiskNumber -Path @($isoFull, $PayloadDir, $HpFirmwareDir, $TailscaleMsiPath, $PSScriptRoot, $script:TempDir))
 
     # ---- locate / verify the target ----------------------------------------------------
     $windowsDrive = $null
@@ -731,6 +742,14 @@ try {
         }
         $injected.Add('\Setup\DiskMaster\*')
     }
+    if ($HpFirmwareDir) {
+        Invoke-Planned "Copy HP firmware payload '$HpFirmwareDir' to \Setup\HpFirmware\" {
+            $dst = "${windowsDrive}:\Setup\HpFirmware"
+            New-Item -ItemType Directory -Path $dst -Force | Out-Null
+            Copy-Item -Path (Join-Path $HpFirmwareDir '*') -Destination $dst -Recurse -Force
+        }
+        $injected.Add('\Setup\HpFirmware\*')
+    }
     $buildInfo = @(
         'FWFLASH build information (contains no secrets)'
         "Built (UTC)  : $([DateTime]::UtcNow.ToString('s'))Z"
@@ -742,6 +761,7 @@ try {
         "Admin user   : $AdminUser"
         "Locale / TZ  : $Locale / $TimeZone"
         "Tailscale    : $(if ($tsKeyPlain) { "configured, hostname $TailscaleHostname" } else { 'not configured' })"
+        "HP firmware  : $(if ($HpFirmwareDir) { 'payload copied to \Setup\HpFirmware (nothing is flashed automatically)' } else { 'none' })"
     ) -join "`r`n"
     Invoke-Planned 'Write \Setup\BUILDINFO.txt' { Write-FileText -Path "${windowsDrive}:\Setup\BUILDINFO.txt" -Text $buildInfo -Bom $false }
     $injected.Add('\Setup\BUILDINFO.txt')

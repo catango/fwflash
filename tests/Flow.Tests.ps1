@@ -117,6 +117,20 @@ Describe 'builder control flow (mocked)' {
         Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'NotSigned'; SignerCertificate = $null } }
         { & $script:Builder @script:common -TargetDiskNumber 3 -WhatIf } | Should -Throw '*not validly signed*'
     }
+    It 'rejects an HpFirmwareDir that does not exist' {
+        { & $script:Builder @script:common -TargetDiskNumber 3 -WhatIf -HpFirmwareDir (Join-Path $TestDrive 'nope') } | Should -Throw '*HpFirmwareDir not found*'
+    }
+    It 'rejects an HpFirmwareDir without manifest.json' {
+        $dir = Join-Path $TestDrive 'hp-empty'; New-Item -ItemType Directory -Path $dir | Out-Null
+        { & $script:Builder @script:common -TargetDiskNumber 3 -WhatIf -HpFirmwareDir $dir } | Should -Throw '*no manifest.json*'
+    }
+    It 'plans the HP firmware copy under -WhatIf and writes nothing' {
+        $dir = Join-Path $TestDrive 'hp-ok'; New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content (Join-Path $dir 'manifest.json') '{}'
+        $out = & $script:Builder @script:common -TargetDiskNumber 3 -WhatIf -HpFirmwareDir $dir 6>&1 | Out-String
+        $out | Should -Match 'What if: Copy HP firmware payload'
+        Should -Invoke Clear-Disk -Times 0 -Exactly
+    }
     It 'rejects a short admin password' {
         $c = @{ IsoPath = $script:Iso; AdminPassword = (ConvertTo-SecureString 'short' -AsPlainText -Force) }
         { & $script:Builder @c -TargetDiskNumber 3 -WhatIf } | Should -Throw '*at least 8*'
