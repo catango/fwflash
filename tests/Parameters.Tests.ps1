@@ -1,0 +1,83 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeAll {
+    . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+    $script:Script = Get-FwFlashScriptPath
+    $script:Cmd    = Get-Command $script:Script
+}
+
+Describe 'New-FwFlashStick.ps1 parameter declaration' {
+    It 'declares the three parameter sets with Disk as default' {
+        $script:Cmd.ParameterSets.Name | Should -Contain 'Disk'
+        $script:Cmd.ParameterSets.Name | Should -Contain 'Vhdx'
+        $script:Cmd.ParameterSets.Name | Should -Contain 'PostProcess'
+        ($script:Cmd.ParameterSets | Where-Object IsDefault).Name | Should -Be 'Disk'
+    }
+    It 'supports ShouldProcess (-WhatIf / -Confirm)' {
+        $script:Cmd.Parameters.Keys | Should -Contain 'WhatIf'
+        $script:Cmd.Parameters.Keys | Should -Contain 'Confirm'
+    }
+    It 'requires IsoPath' {
+        $script:Cmd.Parameters['IsoPath'].Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory | Should -Contain $true
+    }
+    It 'keeps target parameters in their own sets' {
+        $script:Cmd.Parameters['TargetDiskNumber'].ParameterSets.Keys | Should -Be @('Disk')
+        $script:Cmd.Parameters['VhdxPath'].ParameterSets.Keys         | Should -Be @('Vhdx')
+        $script:Cmd.Parameters['VhdxSizeGB'].ParameterSets.Keys       | Should -Be @('Vhdx')
+        $script:Cmd.Parameters['WindowsDriveLetter'].ParameterSets.Keys | Should -Be @('PostProcess')
+    }
+    It 'uses SecureString for both secrets' {
+        $script:Cmd.Parameters['AdminPassword'].ParameterType.Name    | Should -Be 'SecureString'
+        $script:Cmd.Parameters['TailscaleAuthKey'].ParameterType.Name | Should -Be 'SecureString'
+    }
+    It 'has comment-based help with synopsis and examples' {
+        $h = Get-Help $script:Script
+        $h.Synopsis | Should -Not -BeNullOrEmpty
+        @($h.Examples.Example).Count | Should -BeGreaterThan 1
+    }
+}
+
+Describe 'New-FwFlashStick.ps1 parameter validation (fails at binding, before any work)' {
+    It 'rejects -TargetDiskNumber together with -VhdxPath' {
+        { & $script:Script -IsoPath x.iso -TargetDiskNumber 1 -VhdxPath y.vhdx -WhatIf } | Should -Throw
+    }
+    It 'rejects -VhdxSizeGB with -TargetDiskNumber' {
+        { & $script:Script -IsoPath x.iso -TargetDiskNumber 1 -VhdxSizeGB 64 -WhatIf } | Should -Throw
+    }
+    It 'makes -WindowsDriveLetter and -PostProcessOnly mandatory in the PostProcess set' {
+        # (checked via metadata: invoking without them would prompt interactively)
+        foreach ($n in 'WindowsDriveLetter', 'PostProcessOnly') {
+            $script:Cmd.Parameters[$n].ParameterSets['PostProcess'].IsMandatory | Should -BeTrue
+        }
+    }
+    It 'rejects -PostProcessOnly together with a target disk' {
+        { & $script:Script -IsoPath x.iso -PostProcessOnly -WindowsDriveLetter E -TargetDiskNumber 1 -WhatIf } | Should -Throw
+    }
+    It 'makes the target mandatory in the Disk and Vhdx sets' {
+        $script:Cmd.Parameters['TargetDiskNumber'].ParameterSets['Disk'].IsMandatory | Should -BeTrue
+        $script:Cmd.Parameters['VhdxPath'].ParameterSets['Vhdx'].IsMandatory         | Should -BeTrue
+    }
+    It 'rejects <Name>=<Value>' -ForEach @(
+        @{ Name = 'ComputerName';       Value = 'THISNAMEISWAYTOOLONG' }
+        @{ Name = 'ComputerName';       Value = '12345' }
+        @{ Name = 'ComputerName';       Value = 'bad_name' }
+        @{ Name = 'AdminUser';          Value = 'a/b' }
+        @{ Name = 'AdminUser';          Value = 'x@y' }
+        @{ Name = 'Locale';             Value = 'english' }
+        @{ Name = 'InputLocale';        Value = '409' }
+        @{ Name = 'TimeZone';           Value = 'Not/AZone' }
+        @{ Name = 'TailscaleHostname';  Value = 'Has_Underscore' }
+        @{ Name = 'TailscaleHostname';  Value = '-lead' }
+        @{ Name = 'NtfyTopic';          Value = 'a b' }
+        @{ Name = 'NtfyTopic';          Value = 'x/../y' }
+    ) {
+        $splat = @{ IsoPath = 'x.iso'; TargetDiskNumber = 1; WhatIf = $true; $Name = $Value }
+        { & $script:Script @splat } | Should -Throw
+    }
+    It 'rejects -VhdxSizeGB below 32' {
+        { & $script:Script -IsoPath x.iso -VhdxPath y.vhdx -VhdxSizeGB 8 -WhatIf } | Should -Throw
+    }
+    It 'rejects a malformed -WindowsDriveLetter' {
+        { & $script:Script -IsoPath x.iso -PostProcessOnly -WindowsDriveLetter 'EE' -WhatIf } | Should -Throw
+    }
+}
