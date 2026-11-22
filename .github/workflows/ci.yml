@@ -147,8 +147,18 @@ jobs:
             [void](New-Item -ItemType Directory -Path $dir -Force)
             $iso = Join-Path $dir 'windows.iso'
             if (-not (Test-Path $iso)) {
-              & curl.exe --location --fail --silent --show-error --retry 3 --retry-delay 10 --output $iso $env:ISO_URL
-              if ($LASTEXITCODE -ne 0) { throw 'ISO download failed (check the secret ISO_URL / expiry of the SAS link)' }
+              # The server may close the connection mid-transfer (curl exit 18): resume instead of starting over.
+              # SHA256 is verified below, so a bad resume cannot slip through.
+              for ($i = 1; $i -le 10; $i++) {
+                & curl.exe --location --fail --silent --show-error --continue-at - --retry 3 --retry-delay 5 --retry-all-errors --output $iso $env:ISO_URL
+                if ($LASTEXITCODE -eq 0) { break }
+                $code = $LASTEXITCODE
+                $have = if (Test-Path $iso) { [math]::Round((Get-Item $iso).Length / 1MB) } else { 0 }
+                Write-Host "download attempt $i failed (curl exit $code), $have MB so far"
+                if ($code -eq 33 -and (Test-Path $iso)) { Remove-Item $iso -Force }   # server cannot resume: start over
+                Start-Sleep -Seconds 10
+              }
+              if ($LASTEXITCODE -ne 0) { throw 'ISO download failed after 10 attempts (check the secret ISO_URL / expiry of the SAS link)' }
             }
           }
           $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $iso).Hash
