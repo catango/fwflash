@@ -98,13 +98,14 @@ jobs:
     outputs:
       built: ${{ steps.result.outputs.built }}
       boot_test: ${{ steps.result.outputs.boot_test }}
-      iso_sha256: ${{ steps.gate.outputs.iso_sha256 }}
+      iso_sha256: ${{ steps.iso.outputs.sha256 }}
     defaults:
       run:
         shell: powershell
     env:
       ISO_URL: ${{ secrets.ISO_URL }}
       ISO_SHA256: ${{ vars.ISO_SHA256 }}
+      ISO_PATH: ${{ vars.ISO_PATH }}      # local ISO on a self-hosted runner; takes precedence over ISO_URL
       ISO_EDITION: ${{ vars.ISO_EDITION || 'Windows 11 Pro' }}
     steps:
       - uses: actions/checkout@v4
@@ -113,32 +114,53 @@ jobs:
         id: gate
         run: |
           function Set-Output($k, $v) { [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
-          if ([string]::IsNullOrWhiteSpace($env:ISO_URL) -or [string]::IsNullOrWhiteSpace($env:ISO_SHA256)) {
-            Set-Output enabled false; Set-Output iso_sha256 ''
-            Write-Host '::notice title=Image test skipped::Set the secret ISO_URL and the variable ISO_SHA256 to build and verify an image (docs/CI.md).'
+          if (-not [string]::IsNullOrWhiteSpace($env:ISO_PATH)) {
+            Set-Output enabled true; Set-Output source path
           }
-          else { Set-Output enabled true; Set-Output iso_sha256 $env:ISO_SHA256.Trim().ToLower() }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:ISO_URL) -and -not [string]::IsNullOrWhiteSpace($env:ISO_SHA256)) {
+            Set-Output enabled true; Set-Output source url
+          }
+          else {
+            Set-Output enabled false; Set-Output source none
+            Write-Host '::notice title=Image test skipped::Set the variable ISO_PATH (self-hosted runner) or the secret ISO_URL plus the variable ISO_SHA256 to build and verify an image (docs/CI.md).'
+          }
 
       - name: Restore ISO cache
-        if: steps.gate.outputs.enabled == 'true'
+        if: steps.gate.outputs.source == 'url'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\iso
           key: iso-${{ vars.ISO_SHA256 }}
 
-      - name: Download and verify ISO
+      - name: Locate ISO (local path or download) and verify
+        id: iso
         if: steps.gate.outputs.enabled == 'true'
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'iso'
-          [void](New-Item -ItemType Directory -Path $dir -Force)
-          $iso = Join-Path $dir 'windows.iso'
-          if (-not (Test-Path $iso)) {
-            & curl.exe --location --fail --silent --show-error --retry 3 --retry-delay 10 --output $iso $env:ISO_URL
-            if ($LASTEXITCODE -ne 0) { throw 'ISO download failed (check the secret ISO_URL / expiry of the SAS link)' }
+          function Set-Output($k, $v) { [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
+          $local = ($env:ISO_PATH -and $env:ISO_PATH.Trim() -ne '')
+          if ($local) {
+            $iso = $env:ISO_PATH.Trim()
+            if (-not (Test-Path -LiteralPath $iso -PathType Leaf)) { throw "ISO_PATH not found on this runner: $iso" }
+          }
+          else {
+            $dir = Join-Path $env:RUNNER_TEMP 'iso'
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+            $iso = Join-Path $dir 'windows.iso'
+            if (-not (Test-Path $iso)) {
+              & curl.exe --location --fail --silent --show-error --retry 3 --retry-delay 10 --output $iso $env:ISO_URL
+              if ($LASTEXITCODE -ne 0) { throw 'ISO download failed (check the secret ISO_URL / expiry of the SAS link)' }
+            }
           }
           $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $iso).Hash
-          if ($h -ine $env:ISO_SHA256.Trim()) { Remove-Item $iso -Force; throw "ISO SHA256 mismatch: got $h" }
-          Write-Host "ISO ok: $([math]::Round((Get-Item $iso).Length / 1GB, 2)) GB, sha256 $h"
+          if (-not [string]::IsNullOrWhiteSpace($env:ISO_SHA256)) {
+            if ($h -ine $env:ISO_SHA256.Trim()) {
+              if (-not $local) { Remove-Item -LiteralPath $iso -Force }   # never delete a local ISO
+              throw "ISO SHA256 mismatch: got $h"
+            }
+          }
+          else { Write-Host '::warning::ISO_SHA256 is not set; the ISO was not checked against a known hash.' }
+          Write-Host "ISO ok: $([math]::Round((Get-Item -LiteralPath $iso).Length / 1GB, 2)) GB, sha256 $h"
+          Set-Output sha256 $h.ToLower()
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_ISO=$iso`n")
 
       - name: Generate throw-away test password

@@ -1,0 +1,120 @@
+# Manual Hyper-V boot test. Run it from the Actions tab ("Run workflow") when you want proof that an image really
+# boots Windows unattended and ends up configured (RDP/NLA, firewall scope, Windows Update off, hibernate off,
+# startup task, optionally Tailscale). Needs a self-hosted Windows runner with Hyper-V; see docs/CI.md.
+#
+# Unlike the 'image' job in ci.yml this workflow never "skips": if Hyper-V is unusable it fails.
+# Use it on a PRIVATE repository only - a self-hosted runner executes the repository's code on your PC.
+
+name: boot-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'Label of the self-hosted Windows runner with Hyper-V (single label)'
+        required: true
+        default: 'fwflash-hyperv'
+        type: string
+      iso_path:
+        description: 'ISO path ON THE RUNNER (empty = repository variable ISO_PATH)'
+        required: false
+        default: ''
+        type: string
+      edition:
+        description: 'Exact image name (empty = repository variable ISO_EDITION, else Windows 11 Pro)'
+        required: false
+        default: ''
+        type: string
+      timeout_minutes:
+        description: 'Minutes to wait for C:\Setup\ip.txt inside the VM'
+        required: false
+        default: '40'
+        type: string
+      keep_vm:
+        description: 'Keep the VM and VHDX afterwards (for debugging)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot-test
+  cancel-in-progress: false
+
+jobs:
+  boot:
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    env:
+      IN_ISO_PATH: ${{ inputs.iso_path }}
+      VAR_ISO_PATH: ${{ vars.ISO_PATH }}
+      ISO_SHA256: ${{ vars.ISO_SHA256 }}
+      IN_EDITION: ${{ inputs.edition }}
+      VAR_EDITION: ${{ vars.ISO_EDITION }}
+      TIMEOUT_MIN: ${{ inputs.timeout_minutes }}
+      KEEP_VM: ${{ inputs.keep_vm }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that Hyper-V is usable
+        run: |
+          $ok = [bool](Get-Command New-VM -ErrorAction SilentlyContinue)
+          if ($ok) { $ok = ((Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -ErrorAction Stop).State -eq 'Enabled') }
+          if (-not $ok) { throw 'Hyper-V is not enabled on this runner (Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All, then reboot).' }
+          if (-not (Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)) { throw 'No "Default Switch" virtual switch on this runner.' }
+          $free = [math]::Round((Get-PSDrive -Name ($env:RUNNER_TEMP.Substring(0, 1))).Free / 1GB, 1)
+          Write-Host "Free space on the runner temp drive: $free GB"
+          if ($free -lt 40) { Write-Host '::warning::Less than 40 GB free; the VHDX build may fail.' }
+
+      - name: Resolve ISO and edition
+        run: |
+          $iso = if ($env:IN_ISO_PATH.Trim()) { $env:IN_ISO_PATH.Trim() } else { $env:VAR_ISO_PATH.Trim() }
+          if (-not $iso) { throw 'No ISO: give the iso_path input or set the repository variable ISO_PATH.' }
+          if (-not (Test-Path -LiteralPath $iso -PathType Leaf)) { throw "ISO not found on this runner: $iso" }
+          if ($env:ISO_SHA256.Trim()) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $iso).Hash
+            if ($h -ine $env:ISO_SHA256.Trim()) { throw "ISO SHA256 mismatch: got $h" }
+            Write-Host "ISO sha256 verified: $h"
+          }
+          else { Write-Host '::warning::ISO_SHA256 is not set; the ISO is not checked against a known hash.' }
+          $ed = if ($env:IN_EDITION.Trim()) { $env:IN_EDITION.Trim() } elseif ($env:VAR_EDITION.Trim()) { $env:VAR_EDITION.Trim() } else { 'Windows 11 Pro' }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_ISO=$iso`nFW_EDITION=$ed`n")
+
+      - name: Generate throw-away test password
+        run: |
+          $b = New-Object byte[] 12
+          [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+          $pw = 'Aa1<&>' + (([Convert]::ToBase64String($b)) -replace '[^A-Za-z0-9]', 'x')
+          Write-Host "::add-mask::$pw"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_PW=$pw`n")
+
+      - name: Build VHDX with the tool (Windows PowerShell 5.1)
+        run: |
+          $vhdx = Join-Path $env:RUNNER_TEMP 'fwflash-boot.vhdx'
+          if (Test-Path -LiteralPath $vhdx) { Remove-Item -LiteralPath $vhdx -Force }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "FW_VHDX=$vhdx`n")
+          $secure = ConvertTo-SecureString $env:FW_PW -AsPlainText -Force
+          .\New-FwFlashStick.ps1 -IsoPath $env:FW_ISO -Edition $env:FW_EDITION -VhdxPath $vhdx -AdminPassword $secure -Confirm:$false
+
+      - name: Verify the image offline (before the first boot changes it)
+        run: .\Test-FwFlashImage.ps1 -VhdxPath $env:FW_VHDX -MustNotContain $env:FW_PW
+
+      - name: Boot it in a Gen2 VM and check the configuration
+        run: |
+          $secure = ConvertTo-SecureString $env:FW_PW -AsPlainText -Force
+          $a = @{ IsoPath = $env:FW_ISO; ExistingVhdx = $env:FW_VHDX; AdminPassword = $secure; TimeoutMinutes = [int]$env:TIMEOUT_MIN }
+          if ($env:KEEP_VM -eq 'true') { $a.KeepVm = $true }
+          .\Test-FwFlashVhdx.ps1 @a
+          if ($LASTEXITCODE -ne 0) { throw "Boot test failed (exit code $LASTEXITCODE)" }
+
+      - name: Cleanup
+        if: always() && env.KEEP_VM != 'true'
+        run: |
+          if ($env:FW_VHDX) { try { Dismount-DiskImage -ImagePath $env:FW_VHDX -ErrorAction SilentlyContinue | Out-Null } catch { } }
+          Get-VM -Name 'fwflash-test-*' -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM $_ -Force -ErrorAction SilentlyContinue }
+          if ($env:FW_VHDX) { Remove-Item -LiteralPath $env:FW_VHDX -Force -ErrorAction SilentlyContinue }

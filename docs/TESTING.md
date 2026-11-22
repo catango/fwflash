@@ -165,6 +165,8 @@ Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All
 Reboot when asked. After the reboot confirm `Get-VMSwitch -Name 'Default Switch'` exists.
 (Without Hyper-V `Test-FwFlashVhdx.ps1` prints `SKIPPED` and exits 0; you can still build a VHDX with the builder.)
 
+> You can also run this stage from GitHub: *Actions → boot-test → Run workflow* on a self-hosted runner on this PC (setup in [CI.md](CI.md)).
+
 ### 3.2 Run the integration test
 
 ```powershell

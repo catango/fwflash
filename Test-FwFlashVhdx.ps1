@@ -209,6 +209,13 @@ finally {
 }
 
 $results | Format-Table -AutoSize -Wrap | Out-String | Write-Host
+if ($env:GITHUB_STEP_SUMMARY) {
+    $md = New-Object System.Text.StringBuilder
+    [void]$md.AppendLine('### Hyper-V boot test')
+    [void]$md.AppendLine('| Check | Result | Detail |'); [void]$md.AppendLine('|---|---|---|')
+    foreach ($r in $results) { [void]$md.AppendLine(('| {0} | {1} | {2} |' -f $r.Check, $r.Result, (([string]$r.Detail) -replace '\|', '/'))) }
+    [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $md.ToString())
+}
 $failed = @($results | Where-Object Result -eq 'FAIL').Count
 if ($failed -gt 0) { Write-Host "$failed check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'All checks passed.' -ForegroundColor Green

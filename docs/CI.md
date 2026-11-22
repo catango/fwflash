@@ -10,6 +10,7 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). What it doe
 | `unit` | windows-latest (**Windows PowerShell 5.1** and pwsh) + ubuntu (pwsh) | the 119 Pester tests: parameters, escaping, templates, disk guards, mocked `-WhatIf`/abort flows |
 | `image` | windows-latest, or your own runner | builds a real VHDX from **your ISO** with the tool (Windows PowerShell 5.1), then `Test-FwFlashImage.ps1` verifies it offline (layout, boot files, BCD, registry, rendered unattend/firstlogon, no secrets in `BUILDINFO.txt`); then, **only if Hyper-V is usable**, boots it in a Gen2 VM via `Test-FwFlashVhdx.ps1` |
 | `release` | ubuntu, on a `v*` tag | publishes `fwflash-<tag>.zip` + `SHA256SUMS`, with a table saying what was actually tested |
+| `boot-test` (separate workflow, manual) | your self-hosted Windows runner with Hyper-V | on demand: build → offline verify → boot in a Gen2 VM → assert; **fails** instead of skipping when Hyper-V is missing |
 
 The image job uses a random throw-away password (masked in logs) and no Tailscale key.
 
@@ -42,7 +43,11 @@ If you later want a downloadable secret-free base image, that is a separate feat
    * **Secret** `ISO_URL` – the direct HTTPS link to the ISO.
    * **Variable** `ISO_SHA256` – SHA256 of the ISO (`Get-FileHash C:\iso\Win11_x64.iso`).
    * Optional **Variable** `ISO_EDITION` – exact image name if not `Windows 11 Pro`.
-4. Without `ISO_URL`/`ISO_SHA256` the `image` job still runs but skips with a notice; lint and unit tests always run.
+4. **Alternative for a self-hosted runner:** set the variable `ISO_PATH` to the ISO's path *on the runner machine*
+   (e.g. `D:\iso\Win11_x64.iso`). It takes precedence over `ISO_URL`, nothing is downloaded or cached, and the
+   file is never modified or deleted. `ISO_SHA256` is then optional but recommended (a warning is printed without it).
+   On a GitHub-hosted runner `ISO_PATH` makes the job fail ("ISO_PATH not found") – leave it unset there.
+5. Without `ISO_PATH` or `ISO_URL`+`ISO_SHA256` the `image` job still runs but skips with a notice; lint and unit tests always run.
 
 The ISO is cached by SHA256 (`actions/cache`, ~5–6 GB of the 10 GB per-repo cache limit); a cache miss re-downloads it.
 
@@ -57,6 +62,23 @@ The ISO is cached by SHA256 (`actions/cache`, ~5–6 GB of the 10 GB per-repo ca
   (one label only). Treat self-hosted runners with care: only use them on a **private** repo (a pull request from a fork could run code on your PC).
   Needs ~40 GB free disk.
 
+## Manual boot test (`boot-test.yml`)
+
+For the Hyper-V boot test without wiring it into every push: *Actions → boot-test → Run workflow*.
+
+One-time runner setup (your Windows 11 Pro PC): enable Hyper-V (`Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All`,
+reboot), then *Settings → Actions → Runners → New self-hosted runner → Windows* and give it the label `fwflash-hyperv`
+(or any single label). **Private repository only.** Run the runner interactively or as a service; the builder needs an
+**elevated** account (service as Local System, or an administrator account).
+
+Inputs: `runner_label` (default `fwflash-hyperv`), `iso_path` (path on the runner; empty = variable `ISO_PATH`), `edition`
+(empty = variable `ISO_EDITION`, else `Windows 11 Pro`), `timeout_minutes` (default 40), `keep_vm`.
+
+Steps: check Hyper-V + *Default Switch* + free disk (≥ 40 GB) → resolve/verify ISO → random throw-away password (masked) →
+build VHDX → offline verification → boot a Gen2 VM (4 GB, Secure Boot `MicrosoftWindows`) and wait for `C:\Setup\ip.txt` →
+assert RDP/NLA, firewall scope, `wuauserv`, hibernate, startup task → table in the run summary → cleanup (unless `keep_vm`).
+Tailscale is not part of this run (it needs a real auth key; use `Test-FwFlashVhdx.ps1 -TailscaleAuthKey` by hand).
+
 ## Releasing
 
 ```bash
@@ -69,7 +91,7 @@ do the manual stages of [TESTING.md](TESTING.md).
 
 ## Caveats
 
-* The workflow has not been run yet (no GitHub access from the authoring environment). The first run may need small fixes, e.g. runner
+* Both workflows have not been run yet (no GitHub access from the authoring environment). The first run may need small fixes, e.g. runner
   disk space for the VHDX build, or Windows PowerShell 5.1 differences; the job logs show which step failed.
 * Third-party actions used: `actions/checkout@v4`, `actions/cache@v4`, `actions/upload-artifact@v4` (pin to commit SHAs if your policy requires).
 * Run lint locally: `Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1`.
