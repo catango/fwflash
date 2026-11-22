@@ -269,27 +269,32 @@ $script:ForceMinDiskBytes = 8e9
 function Assert-SafeTargetDisk {
     <# Throws (listing every violated rule) unless the disk may be wiped.
        -HostDiskNumber: disks that hold the running OS, page file, ISO or payload sources.
-       -Force relaxes the SIZE window only. #>
+       -Force relaxes the SIZE window only. -AllowVirtual additionally accepts 'File Backed Virtual'
+       (VHDX) disks; every other rule still applies to them. #>
     param(
         [Parameter(Mandatory = $true)]$Disk,
         [int[]]$HostDiskNumber = @(),
-        [switch]$Force
+        [switch]$Force,
+        [switch]$AllowVirtual    # accept a file-backed VHDX that this tool (or the operator) attached
     )
     $problems = New-Object System.Collections.Generic.List[string]
-    if ([string]$Disk.BusType -ne 'USB') { $problems.Add("BusType is '$($Disk.BusType)', not 'USB'.") }
+    $isVirtual = $AllowVirtual -and ([string]$Disk.BusType -eq 'File Backed Virtual')
+    if (-not $isVirtual -and [string]$Disk.BusType -ne 'USB') { $problems.Add("BusType is '$($Disk.BusType)', not 'USB'.") }
     if ($Disk.IsBoot)   { $problems.Add('Disk is flagged IsBoot.') }
     if ($Disk.IsSystem) { $problems.Add('Disk is flagged IsSystem.') }
     if (@($HostDiskNumber) -contains [int]$Disk.Number) {
         $problems.Add('Disk hosts the running OS, the page file, the ISO or a payload source.')
     }
     $size = [double]$Disk.Size
-    if ($Force) {
-        if ($size -lt $script:ForceMinDiskBytes) {
-            $problems.Add(('Size {0:N1} GB is below the absolute minimum of {1:N0} GB (even with -Force).' -f ($size / 1e9), ($script:ForceMinDiskBytes / 1e9)))
+    if (-not $isVirtual) {   # the size window is meaningless for a VHDX the operator sized themselves
+        if ($Force) {
+            if ($size -lt $script:ForceMinDiskBytes) {
+                $problems.Add(('Size {0:N1} GB is below the absolute minimum of {1:N0} GB (even with -Force).' -f ($size / 1e9), ($script:ForceMinDiskBytes / 1e9)))
+            }
         }
-    }
-    elseif ($size -lt $script:MinDiskBytes -or $size -gt $script:MaxDiskBytes) {
-        $problems.Add(('Size {0:N1} GB is outside {1:N0}..{2:N0} GB (-Force relaxes only this).' -f ($size / 1e9), ($script:MinDiskBytes / 1e9), ($script:MaxDiskBytes / 1e9)))
+        elseif ($size -lt $script:MinDiskBytes -or $size -gt $script:MaxDiskBytes) {
+            $problems.Add(('Size {0:N1} GB is outside {1:N0}..{2:N0} GB (-Force relaxes only this).' -f ($size / 1e9), ($script:MinDiskBytes / 1e9), ($script:MaxDiskBytes / 1e9)))
+        }
     }
     if ($problems.Count -gt 0) {
         throw ("Refusing to use disk {0} ({1}):{2}  - {3}" -f $Disk.Number, $Disk.FriendlyName, [Environment]::NewLine,
@@ -334,5 +339,403 @@ function Confirm-TargetSerial {
 
 #endregion
 
-#region MAIN-PLACEHOLDER
+#region ---- environment-touching functions (Windows only) -------------------------------
+
+function Test-Prerequisite {
+    <# Admin rights, PowerShell version, required cmdlets and native tools. #>
+    if ($env:OS -ne 'Windows_NT') { throw 'This tool runs on Windows 10/11 only.' }
+    if ($PSVersionTable.PSVersion -lt [version]'5.1') { throw "PowerShell 5.1 or newer is required (found $($PSVersionTable.PSVersion))." }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run this script from an elevated (Administrator) PowerShell.'
+    }
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'A 64-bit Windows is required.' }
+    $missing = @('Get-Disk', 'Get-Partition', 'Clear-Disk', 'Initialize-Disk', 'New-Partition', 'Format-Volume',
+                 'Mount-DiskImage', 'Dismount-DiskImage', 'Get-WindowsImage', 'Expand-WindowsImage',
+                 'Write-VolumeCache', 'bcdboot.exe', 'reg.exe') |
+        Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+    if ($missing) { throw ('Missing required commands (Storage / DISM modules or tools): ' + ($missing -join ', ')) }
+}
+
+function Get-HostDiskNumber {
+    <# Disk numbers that must never be a target: system drive, page files, and the disks holding
+       any of the given paths (ISO, payloads, temp folder). #>
+    param([string[]]$Path = @())
+    $must = New-Object System.Collections.Generic.List[string]
+    $must.Add($env:SystemDrive.Substring(0, 1))
+    foreach ($pf in @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)) {
+        if ($pf.Name -match '^([A-Za-z]):') { $must.Add($Matches[1]) }
+    }
+    $optional = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $Path) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $full = [System.IO.Path]::GetFullPath($p)
+        if ($full -match '^([A-Za-z]):') { $optional.Add($Matches[1]) }
+    }
+    $numbers = New-Object System.Collections.Generic.List[int]
+    foreach ($l in ($must | Select-Object -Unique)) {
+        $parts = @(Get-Partition -DriveLetter $l -ErrorAction SilentlyContinue)
+        if ($parts.Count -eq 0) { throw "Cannot determine which disk hosts drive ${l}: (system drive / page file) - refusing to continue." }
+        foreach ($pt in $parts) { $numbers.Add([int]$pt.DiskNumber) }
+    }
+    foreach ($l in ($optional | Select-Object -Unique)) {
+        foreach ($pt in @(Get-Partition -DriveLetter $l -ErrorAction SilentlyContinue)) { $numbers.Add([int]$pt.DiskNumber) }
+    }
+    return @($numbers | Select-Object -Unique)
+}
+
+function Get-FreeDriveLetter {
+    param([string[]]$Exclude = @())
+    $used = @([System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpper() }) + @($Exclude | ForEach-Object { $_.ToUpper() })
+    foreach ($c in [char[]]'ZYXWVUTSRQPONMLKJIHGFED') { if ($used -notcontains [string]$c) { return [string]$c } }
+    throw 'No free drive letter available.'
+}
+
+function Invoke-Planned {
+    <# Runs an action, or only prints it under -WhatIf (WhatIfPreference is inherited from the script). #>
+    param([Parameter(Mandatory = $true)][string]$Description, [Parameter(Mandatory = $true)][scriptblock]$Action)
+    if ($WhatIfPreference) { Write-Host "What if: $Description"; return }
+    Write-Host "==> $Description"
+    & $Action
+}
+
+function Mount-FwIso {
+    <# Mounts the ISO read-only (also under -WhatIf: it is needed for the edition check and writes nothing). #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $img = Mount-DiskImage -ImagePath $Path -StorageType ISO -Access ReadOnly -PassThru -WhatIf:$false -Confirm:$false
+    $vol = $img | Get-Volume
+    if (-not $vol -or -not $vol.DriveLetter) { throw "ISO mounted but has no drive letter: $Path" }
+    return [string]$vol.DriveLetter
+}
+
+function Find-InstallImage {
+    param([Parameter(Mandatory = $true)][string]$IsoDrive)
+    foreach ($n in 'install.wim', 'install.esd') {
+        $p = "${IsoDrive}:\sources\$n"
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    throw "Neither sources\install.wim nor sources\install.esd found on ${IsoDrive}: (split install.swm images are not supported)."
+}
+
+function New-StickLayout {
+    <# GPT: ESP (FAT32) + MSR + NTFS Windows partition. Returns the two drive letters. #>
+    param([Parameter(Mandatory = $true)][int]$DiskNumber, [int]$EspSizeMB = 300)
+    $esp = Get-FreeDriveLetter
+    $win = Get-FreeDriveLetter -Exclude $esp
+    Initialize-Disk -Number $DiskNumber -PartitionStyle GPT -ErrorAction Stop
+    $p1 = New-Partition -DiskNumber $DiskNumber -Size ($EspSizeMB * 1MB) -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -DriveLetter $esp
+    Format-Volume -Partition $p1 -FileSystem FAT32 -NewFileSystemLabel 'SYSTEM' -Confirm:$false | Out-Null
+    New-Partition -DiskNumber $DiskNumber -Size 16MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' | Out-Null
+    $p3 = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -DriveLetter $win
+    Format-Volume -Partition $p3 -FileSystem NTFS -NewFileSystemLabel 'FWFLASH' -Confirm:$false | Out-Null
+    return [pscustomobject]@{ Esp = $esp; Windows = $win }
+}
+
+function Invoke-NativeChecked {
+    param([Parameter(Mandatory = $true)][string]$File, [string[]]$Arguments = @())
+    $out = & $File @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ("{0} failed with exit code {1}:{2}{3}" -f $File, $LASTEXITCODE, [Environment]::NewLine, ($out -join [Environment]::NewLine)) }
+    return $out
+}
+
+function Set-OfflineImageTweak {
+    <# Offline registry edits on the applied image (see docs/RESEARCH.md). #>
+    param([Parameter(Mandatory = $true)][string]$WindowsDrive)
+    $hive = "${WindowsDrive}:\Windows\System32\config\SYSTEM"
+    if (-not (Test-Path -LiteralPath $hive)) { throw "SYSTEM hive not found: $hive" }
+    $key = 'HKLM\FWFLASH_OFFLINE'
+    Invoke-NativeChecked -File reg.exe -Arguments @('load', $key, $hive) | Out-Null
+    try {
+        # RESEARCH-PLACEHOLDER
+    }
+    finally {
+        [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+        for ($i = 0; $i -lt 10; $i++) {
+            & reg.exe unload $key 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not unload $key - reboot or run: reg unload $key" }
+    }
+}
+
+function Test-TailscaleMsi {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Tailscale MSI not found: $Path" }
+    if ([IO.Path]::GetExtension($Path) -ne '.msi') { throw "Tailscale installer must be an .msi: $Path" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale') {
+        throw "The MSI is not validly signed by Tailscale (status: $($sig.Status)). Download it again from https://pkgs.tailscale.com/stable/#windows"
+    }
+}
+
+function Write-FileText {
+    param([string]$Path, [string]$Text, [bool]$Bom)
+    $dir = Split-Path -Parent $Path
+    [void][System.IO.Directory]::CreateDirectory($dir)
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($Bom)))
+}
+
+#endregion
+
+#region ---- main ------------------------------------------------------------------------
+
+$secretValues = New-Object System.Collections.Generic.List[string]
+$script:TempDir = $null
+$script:MountedIso = $null
+$script:MountedVhdx = $null
+$script:LettersToRelease = @()
+
+try {
+    Write-Host "New-FwFlashStick $script:ToolVersion  mode=$($PSCmdlet.ParameterSetName)$(if ($WhatIfPreference) { '  (WhatIf: no changes will be made)' })"
+    Test-Prerequisite
+
+    # ---- inputs -------------------------------------------------------------------------
+    if (-not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) { throw "ISO not found: $IsoPath" }
+    $isoFull = (Resolve-Path -LiteralPath $IsoPath).ProviderPath
+    $templateDir = Join-Path $PSScriptRoot 'templates'
+    foreach ($t in 'unattend.xml', 'firstlogon.ps1') {
+        if (-not (Test-Path -LiteralPath (Join-Path $templateDir $t))) { throw "Template missing: $(Join-Path $templateDir $t)" }
+    }
+    if ($PayloadDir -and -not (Test-Path -LiteralPath $PayloadDir -PathType Container)) { throw "PayloadDir not found: $PayloadDir" }
+    if (-not $InputLocale) { $InputLocale = $Locale }
+
+    if ($AdminPassword) { $adminPlain = ConvertFrom-SecureStringPlain $AdminPassword }
+    elseif ($WhatIfPreference) { $adminPlain = 'WhatIf-only-Placeholder-1' }   # keep -WhatIf non-interactive
+    else {
+        $p1 = Read-Host -AsSecureString "Password for local admin '$AdminUser'"
+        $p2 = Read-Host -AsSecureString 'Repeat password'
+        $adminPlain = ConvertFrom-SecureStringPlain $p1
+        if ($adminPlain -cne (ConvertFrom-SecureStringPlain $p2)) { throw 'Passwords do not match.' }
+    }
+    if ($adminPlain.Length -lt 8) { throw 'Admin password must have at least 8 characters (NLA does not accept blank or trivially short passwords).' }
+    if ($adminPlain -match '[\x00-\x1F]') { throw 'Admin password must not contain control characters.' }
+    $secretValues.Add($adminPlain)
+
+    $tsKeyPlain = ''
+    if ($TailscaleAuthKey) {
+        $tsKeyPlain = ConvertFrom-SecureStringPlain $TailscaleAuthKey
+        if ([string]::IsNullOrWhiteSpace($tsKeyPlain) -or $tsKeyPlain -match '[\x00-\x1F\s]') { throw 'Tailscale auth key is empty or contains whitespace/control characters.' }
+        $secretValues.Add($tsKeyPlain)
+        if (-not $TailscaleMsiPath) { throw '-TailscaleAuthKey needs -TailscaleMsiPath (download: https://pkgs.tailscale.com/stable/#windows).' }
+    }
+    if ($TailscaleMsiPath) { Test-TailscaleMsi -Path $TailscaleMsiPath }
+
+    # ---- render + validate templates BEFORE touching any disk ---------------------------
+    $script:TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('fwflash-' + [guid]::NewGuid().ToString('N'))
+    [void][System.IO.Directory]::CreateDirectory($script:TempDir)   # scratch space: must exist even under -WhatIf
+    $unattendText = Expand-Template -Escape Xml -Template (Get-Content -LiteralPath (Join-Path $templateDir 'unattend.xml') -Raw -Encoding UTF8) -Values @{
+        COMPUTER_NAME  = $ComputerName
+        ADMIN_USER     = $AdminUser
+        ADMIN_PASSWORD = $adminPlain
+        LOCALE         = $Locale
+        INPUT_LOCALE   = $InputLocale
+        TIME_ZONE      = $TimeZone
+    }
+    Test-RenderedXml -Text $unattendText
+    $firstLogonText = Expand-Template -Escape PowerShell -Template (Get-Content -LiteralPath (Join-Path $templateDir 'firstlogon.ps1') -Raw -Encoding UTF8) -Values @{
+        TAILSCALE_AUTHKEY  = $tsKeyPlain
+        TAILSCALE_HOSTNAME = $TailscaleHostname
+        NTFY_TOPIC         = [string]$NtfyTopic
+    }
+    Test-RenderedPowerShell -Text $firstLogonText
+    $renderedUnattend  = Join-Path $script:TempDir 'unattend.xml'
+    $renderedFirstLogon = Join-Path $script:TempDir 'firstlogon.ps1'
+    Write-FileText -Path $renderedUnattend -Text $unattendText -Bom $false
+    Write-FileText -Path $renderedFirstLogon -Text $firstLogonText -Bom $true
+    Write-Host 'Templates rendered and validated (XML well-formed, PowerShell parses, no placeholders left).'
+
+    $hostDisks = @(Get-HostDiskNumber -Path @($isoFull, $PayloadDir, $TailscaleMsiPath, $PSScriptRoot, $script:TempDir))
+
+    # ---- locate / verify the target ----------------------------------------------------
+    $windowsDrive = $null
+    $espDrive = $null
+    $snapshot = $null
+    $targetLabel = $null
+    $isDiskMode = $PSCmdlet.ParameterSetName -eq 'Disk'
+
+    if ($PSCmdlet.ParameterSetName -eq 'PostProcess') {
+        $windowsDrive = $WindowsDriveLetter.Substring(0, 1).ToUpper()
+        if ($windowsDrive -eq $env:SystemDrive.Substring(0, 1).ToUpper()) { throw "Refusing to modify the running system drive ${windowsDrive}:." }
+        if (-not (Test-Path -LiteralPath "${windowsDrive}:\Windows\System32\config\SYSTEM")) { throw "${windowsDrive}: does not contain an offline Windows installation." }
+        $part = @(Get-Partition -DriveLetter $windowsDrive -ErrorAction Stop)[0]
+        $targetDisk = Get-Disk -Number $part.DiskNumber
+        Assert-SafeTargetDisk -Disk $targetDisk -HostDiskNumber $hostDisks -Force:$Force -AllowVirtual
+        $targetLabel = "volume ${windowsDrive}: on disk $($targetDisk.Number) ($($targetDisk.FriendlyName))"
+    }
+    elseif ($isDiskMode) {
+        $targetDisk = Get-Disk -Number $TargetDiskNumber
+        $targetParts = @(Get-Partition -DiskNumber $TargetDiskNumber -ErrorAction SilentlyContinue)
+        Assert-SafeTargetDisk -Disk $targetDisk -HostDiskNumber $hostDisks -Force:$Force
+        $snapshot = Get-DiskSnapshot -Disk $targetDisk -Partition $targetParts
+        $targetLabel = "disk $($snapshot.Number): $($snapshot.Model), serial '$($snapshot.SerialNumber)', {0:N1} GB" -f ($snapshot.Size / 1e9)
+        Write-Host ''
+        Write-Host 'TARGET DISK (everything on it will be ERASED):'
+        Write-Host "  Number : $($snapshot.Number)"
+        Write-Host "  Model  : $($snapshot.Model)"
+        Write-Host "  Serial : $($snapshot.SerialNumber)"
+        Write-Host ("  Size   : {0:N1} GB   Bus: {1}" -f ($snapshot.Size / 1e9), $snapshot.BusType)
+        if ($targetParts.Count -eq 0) { Write-Host '  Partitions: none' }
+        foreach ($tp in $targetParts) {
+            $vl = ''; if ($tp.DriveLetter) { $vl = "$($tp.DriveLetter):" }
+            Write-Host ("  Partition {0}: {1,8:N1} GB  {2}  {3}" -f $tp.PartitionNumber, ($tp.Size / 1e9), $tp.Type, $vl)
+        }
+        Write-Host ''
+    }
+    else {
+        if (Test-Path -LiteralPath $VhdxPath) { throw "VHDX already exists, refusing to overwrite: $VhdxPath" }
+        $vhdxDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($VhdxPath))
+        if (-not (Test-Path -LiteralPath $vhdxDir -PathType Container)) { throw "Folder for the VHDX does not exist: $vhdxDir" }
+        $targetLabel = "new VHDX $VhdxPath ($VhdxSizeGB GB)"
+    }
+
+    # ---- ISO / edition (read-only; also under -WhatIf) ---------------------------------
+    $imageIndex = $null
+    $isoDrive = $null
+    if ($PSCmdlet.ParameterSetName -ne 'PostProcess') {
+        $isoDrive = Mount-FwIso -Path $isoFull
+        $script:MountedIso = $isoFull
+        $installImage = Find-InstallImage -IsoDrive $isoDrive
+        $images = @(Get-WindowsImage -ImagePath $installImage)
+        $imageIndex = Resolve-WimEdition -Image $images -Edition $Edition
+        $info = Get-WindowsImage -ImagePath $installImage -Index $imageIndex
+        Write-Host ("Image: {0} (index {1}) from {2}" -f $info.ImageName, $imageIndex, (Split-Path -Leaf $installImage))
+        if ($info.PSObject.Properties.Name -contains 'Languages' -and $info.Languages -and
+            -not (@($info.Languages) | Where-Object { $_ -ieq $Locale })) {
+            Write-Warning ("Locale '$Locale' is not among the image languages ($(@($info.Languages) -join ', ')); setup may reject the UILanguage. Use -Locale with an installed language.")
+        }
+    }
+
+    # ---- confirmation (the typed serial IS the confirmation for a disk wipe) ------------
+    if ($isDiskMode) {
+        if ($WhatIfPreference) {
+            Write-Host "What if: would ask the operator to type the serial number '$($snapshot.SerialNumber)' of disk $($snapshot.Number)."
+        }
+        else {
+            $confirmOff = $PSBoundParameters.ContainsKey('Confirm') -and -not $PSBoundParameters['Confirm']
+            if (-not $confirmOff) { Confirm-TargetSerial -Snapshot $snapshot }
+            $ConfirmPreference = 'None'    # serial already typed; avoid a second y/n prompt
+        }
+    }
+    if (-not $PSCmdlet.ShouldProcess($targetLabel, 'Build Windows target') -and -not $WhatIfPreference) {
+        Write-Host 'Cancelled - nothing was changed.'
+        return
+    }
+
+    # ---- build ---------------------------------------------------------------------------
+    if ($isDiskMode) {
+        Invoke-Planned "Re-read disk by UniqueId '$($snapshot.UniqueId)', verify unchanged, then Clear-Disk -Number $($snapshot.Number) -RemoveData -RemoveOEM" {
+            $fresh = Get-Disk -UniqueId $snapshot.UniqueId -ErrorAction Stop
+            $freshParts = @(Get-Partition -DiskNumber $fresh.Number -ErrorAction SilentlyContinue)
+            Assert-DiskUnchanged -Expected $snapshot -Current (Get-DiskSnapshot -Disk $fresh -Partition $freshParts)
+            Assert-SafeTargetDisk -Disk $fresh -HostDiskNumber $hostDisks -Force:$Force
+            Clear-Disk -Number $fresh.Number -RemoveData -RemoveOEM -Confirm:$false
+        }
+        Invoke-Planned 'Create GPT: EFI system partition 300 MB FAT32, MSR 16 MB, NTFS Windows partition (rest of disk)' {
+            $lay = New-StickLayout -DiskNumber $snapshot.Number
+            $script:Layout = $lay
+        }
+        if (-not $WhatIfPreference) { $espDrive = $script:Layout.Esp; $windowsDrive = $script:Layout.Windows; $script:LettersToRelease = @($espDrive, $windowsDrive) }
+    }
+    elseif ($PSCmdlet.ParameterSetName -eq 'Vhdx') {
+        Invoke-Planned "Create VHDX '$VhdxPath' ($VhdxSizeGB GB, dynamic), attach it, create the same GPT layout" {
+            $full = [System.IO.Path]::GetFullPath($VhdxPath)
+            if (Get-Command New-VHD -ErrorAction SilentlyContinue) {
+                New-VHD -Path $full -SizeBytes ([uint64]$VhdxSizeGB * 1GB) -Dynamic | Out-Null
+            }
+            else {
+                $dp = Join-Path $script:TempDir 'mkvhdx.txt'
+                Set-Content -LiteralPath $dp -Value ("create vdisk file=`"$full`" maximum=$($VhdxSizeGB * 1024) type=expandable") -Encoding ASCII
+                Invoke-NativeChecked -File diskpart.exe -Arguments @('/s', $dp) | Out-Null
+            }
+            $script:MountedVhdx = $full
+            Mount-DiskImage -ImagePath $full -StorageType VHDX -Access ReadWrite | Out-Null
+            $vd = Get-DiskImage -ImagePath $full | Get-Disk
+            Assert-SafeTargetDisk -Disk $vd -HostDiskNumber $hostDisks -AllowVirtual
+            $script:Layout = New-StickLayout -DiskNumber $vd.Number
+        }
+        if (-not $WhatIfPreference) { $espDrive = $script:Layout.Esp; $windowsDrive = $script:Layout.Windows }
+    }
+
+    if ($PSCmdlet.ParameterSetName -ne 'PostProcess') {
+        Invoke-Planned "Expand-WindowsImage '$Edition' (index $imageIndex) to the Windows partition" {
+            Expand-WindowsImage -ImagePath $installImage -Index $imageIndex -ApplyPath "${windowsDrive}:\" -ErrorAction Stop | Out-Null
+        }
+        Invoke-Planned 'bcdboot <W>:\Windows /s <ESP>: /f UEFI' {
+            Invoke-NativeChecked -File bcdboot.exe -Arguments @("${windowsDrive}:\Windows", '/s', "${espDrive}:", '/f', 'UEFI') | Out-Null
+        }
+    }
+
+    Invoke-Planned 'Offline registry tweaks (see docs/RESEARCH.md)' { Set-OfflineImageTweak -WindowsDrive $windowsDrive }
+
+    # ---- inject ---------------------------------------------------------------------------
+    $injected = New-Object System.Collections.Generic.List[string]
+    Invoke-Planned 'Write \Windows\Panther\unattend.xml and \Setup\firstlogon.ps1' {
+        New-Item -ItemType Directory -Path "${windowsDrive}:\Windows\Panther", "${windowsDrive}:\Setup" -Force | Out-Null
+        Copy-Item -LiteralPath $renderedUnattend -Destination "${windowsDrive}:\Windows\Panther\unattend.xml" -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $renderedFirstLogon -Destination "${windowsDrive}:\Setup\firstlogon.ps1" -Force -ErrorAction Stop
+    }
+    $injected.Add('\Windows\Panther\unattend.xml'); $injected.Add('\Setup\firstlogon.ps1')
+    if ($TailscaleMsiPath) {
+        Invoke-Planned 'Copy Tailscale MSI to \Setup\tailscale.msi' { Copy-Item -LiteralPath $TailscaleMsiPath -Destination "${windowsDrive}:\Setup\tailscale.msi" -Force }
+        $injected.Add('\Setup\tailscale.msi')
+    }
+    if ($PayloadDir) {
+        Invoke-Planned "Copy payload '$PayloadDir' to \Setup\DiskMaster\" {
+            $dst = "${windowsDrive}:\Setup\DiskMaster"
+            New-Item -ItemType Directory -Path $dst -Force | Out-Null
+            Copy-Item -Path (Join-Path $PayloadDir '*') -Destination $dst -Recurse -Force
+        }
+        $injected.Add('\Setup\DiskMaster\*')
+    }
+    $buildInfo = @(
+        'FWFLASH build information (contains no secrets)'
+        "Built (UTC)  : $([DateTime]::UtcNow.ToString('s'))Z"
+        "Tool version : $script:ToolVersion"
+        "ISO          : $(Split-Path -Leaf $isoFull)"
+        "Edition      : $Edition$(if ($PSCmdlet.ParameterSetName -eq 'PostProcess') { ' (as given, not verified: PostProcess mode)' })"
+        "Mode         : $($PSCmdlet.ParameterSetName)"
+        "Computer name: $ComputerName"
+        "Admin user   : $AdminUser"
+        "Locale / TZ  : $Locale / $TimeZone"
+        "Tailscale    : $(if ($tsKeyPlain) { "configured, hostname $TailscaleHostname" } else { 'not configured' })"
+    ) -join "`r`n"
+    Invoke-Planned 'Write \Setup\BUILDINFO.txt' { Write-FileText -Path "${windowsDrive}:\Setup\BUILDINFO.txt" -Text $buildInfo -Bom $false }
+    $injected.Add('\Setup\BUILDINFO.txt')
+    if (-not $WhatIfPreference -and $windowsDrive) { Write-VolumeCache -DriveLetter $windowsDrive }
+
+    # ---- summary --------------------------------------------------------------------------
+    Write-Host ''
+    Write-Host '================ SUMMARY ================'
+    Write-Host "Target      : $targetLabel"
+    if ($WhatIfPreference) { Write-Host 'Result      : WhatIf - all checks passed, nothing was written.' }
+    else {
+        if ($espDrive) { Write-Host "Layout      : ESP ${espDrive}: (FAT32, 300 MB) | MSR 16 MB | Windows ${windowsDrive}: (NTFS)" }
+        else { Write-Host "Volume      : Windows ${windowsDrive}: (existing, not re-imaged)" }
+        Write-Host "Injected    : $($injected -join ', ')"
+    }
+    Write-Host "Edition     : $Edition   Computer: $ComputerName   Admin: $AdminUser   Password: ********"
+    Write-Host "Tailscale   : $(if ($tsKeyPlain) { "yes (hostname $TailscaleHostname, key ********)" } else { 'no' })"
+    Write-Host ''
+    Write-Host 'Next steps:'
+    Write-Host '  1. Eject the stick, put it in the target, set UEFI to boot USB first (see README).'
+    Write-Host '  2. Wait for first boot + setup (several minutes), then: mstsc /v:<name or IP>'
+    Write-Host '  3. WARNING: the stick holds the admin password and Tailscale key in PLAINTEXT.'
+    Write-Host '     Revoke the Tailscale key afterwards and WIPE the stick (Clear-Disk / diskpart clean all).'
+}
+catch {
+    $msg = Hide-Secret -Text $_.Exception.Message -Secret $secretValues.ToArray()
+    throw $msg    # re-thrown as plain text so the original (unmasked) exception is never printed
+}
+finally {
+    foreach ($l in @($script:LettersToRelease)) {
+        try { Get-Partition -DriveLetter $l -ErrorAction SilentlyContinue | Remove-PartitionAccessPath -AccessPath "${l}:\" -ErrorAction SilentlyContinue } catch { }
+    }
+    if ($script:MountedVhdx) { try { Dismount-DiskImage -ImagePath $script:MountedVhdx -ErrorAction SilentlyContinue | Out-Null } catch { } }
+    if ($script:MountedIso)  { try { Dismount-DiskImage -ImagePath $script:MountedIso  -ErrorAction SilentlyContinue | Out-Null } catch { } }
+    if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
+        Remove-Item -LiteralPath $script:TempDir -Recurse -Force -ErrorAction SilentlyContinue -WhatIf:$false
+    }
+}
+
 #endregion
