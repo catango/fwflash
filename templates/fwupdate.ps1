@@ -95,6 +95,15 @@ function Read-FwManifest {
     return $m
 }
 
+function Get-FileHashHex {
+    <# SHA256 via .NET. Get-FileHash is a script cmdlet in Windows PowerShell 5.1 and returns nothing under -WhatIf. #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $alg = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($alg.ComputeHash($fs)).Replace('-', '') }
+    finally { $fs.Dispose(); $alg.Dispose() }
+}
+
 function Test-PayloadIntegrity {
     <# Returns a list of problems (empty = every recorded file is present with the recorded size and SHA256). #>
     param([Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)]$Manifest)
@@ -106,7 +115,7 @@ function Test-PayloadIntegrity {
         $p = Join-Path $root $f.name
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $problems.Add("missing: $($f.name)"); continue }
         if ((Get-Item -LiteralPath $p).Length -ne [int64]$f.size) { $problems.Add("size differs: $($f.name)"); continue }
-        if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne ([string]$f.sha256).ToUpperInvariant()) { $problems.Add("SHA256 differs: $($f.name)") }
+        if ((Get-FileHashHex -Path $p) -ne ([string]$f.sha256).ToUpperInvariant()) { $problems.Add("SHA256 differs: $($f.name)") }
     }
     if (-not (@($Manifest.bios.files) | Where-Object { $_.name -eq $Manifest.bios.flashTool })) { $problems.Add("flash tool $($Manifest.bios.flashTool) is not in the file list") }
     if (-not (@($Manifest.bios.files) | Where-Object { $_.name -eq $Manifest.bios.biosImage })) { $problems.Add("BIOS image $($Manifest.bios.biosImage) is not in the file list") }

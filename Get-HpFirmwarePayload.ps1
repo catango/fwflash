@@ -221,8 +221,12 @@ function Save-HpFile {
 
 function Get-Sha256Hex {
     param([Parameter(Mandatory = $true)][string]$Path, [string]$Algorithm = 'SHA256')
-    $WhatIfPreference = $false    # Windows PowerShell 5.1's Get-FileHash is a script cmdlet that returns nothing under -WhatIf
-    return (Get-FileHash -LiteralPath $Path -Algorithm $Algorithm).Hash.ToUpperInvariant()
+    # .NET instead of Get-FileHash: in Windows PowerShell 5.1 that is a script cmdlet that returns nothing under -WhatIf.
+    $alg = [System.Security.Cryptography.HashAlgorithm]::Create($Algorithm)
+    if (-not $alg) { throw "Unknown hash algorithm: $Algorithm" }
+    $fs = [System.IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($alg.ComputeHash($fs)).Replace('-', '') }
+    finally { $fs.Dispose(); $alg.Dispose() }
 }
 
 function Expand-SoftPaqCab {
