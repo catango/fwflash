@@ -86,6 +86,13 @@ Describe 'Read-FwManifest and Test-PayloadIntegrity' {
         $d = Join-Path $TestDrive 'int1'; New-FakePayload -Root $d
         @(Test-PayloadIntegrity -Dir $d -Manifest (Read-FwManifest -Dir $d)).Count | Should -Be 0
     }
+    It 'still hashes under -WhatIf (Windows PowerShell 5.1 Get-FileHash prints instead of working under -WhatIf)' {
+        $d = Join-Path $TestDrive 'int-whatif'; New-FakePayload -Root $d
+        $m = Read-FwManifest -Dir $d
+        $old = $WhatIfPreference; $WhatIfPreference = $true
+        try { $p = @(Test-PayloadIntegrity -Dir $d -Manifest $m) } finally { $WhatIfPreference = $old }
+        $p.Count | Should -Be 0
+    }
     It 'detects a modified BIOS image' {
         $d = Join-Path $TestDrive 'int2'; New-FakePayload -Root $d
         [IO.File]::WriteAllBytes((Join-Path $d 'bios\sp156656\Q22_023000.bin'), [Text.Encoding]::ASCII.GetBytes('payload Q22_023000.bi!'))

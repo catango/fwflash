@@ -98,6 +98,7 @@ function Read-FwManifest {
 function Test-PayloadIntegrity {
     <# Returns a list of problems (empty = every recorded file is present with the recorded size and SHA256). #>
     param([Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)]$Manifest)
+    $WhatIfPreference = $false    # read-only helper: under -WhatIf Windows PowerShell 5.1's script cmdlets (Get-FileHash, module auto-load) print instead of working
     $problems = New-Object System.Collections.Generic.List[string]
     $root = Join-Path $Dir ($Manifest.bios.flashDir -replace '/', '\')
     foreach ($f in @($Manifest.bios.files)) {
@@ -168,6 +169,7 @@ function Test-Administrator {
 }
 
 function Get-SystemFact {
+    $WhatIfPreference = $false    # read-only helper: under -WhatIf Windows PowerShell 5.1's script cmdlets (Get-FileHash, module auto-load) print instead of working
     $board = Get-CimInstance -ClassName Win32_BaseBoard
     $bios = Get-CimInstance -ClassName Win32_BIOS
     $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct
@@ -183,6 +185,7 @@ function Get-SystemFact {
 function Get-StickFact {
     <# Where is the running Windows? Flashing stages the BIOS image on the ESP of this disk. #>
     $letter = $env:SystemDrive.TrimEnd(':')
+    $WhatIfPreference = $false    # read-only helper: under -WhatIf Windows PowerShell 5.1's script cmdlets (Get-FileHash, module auto-load) print instead of working
     $part = Get-Partition -DriveLetter $letter
     $disk = Get-Disk -Number $part.DiskNumber
     $esp = Get-Partition -DiskNumber $part.DiskNumber | Where-Object { [string]$_.Type -eq 'System' } | Select-Object -First 1
@@ -198,6 +201,7 @@ function Get-BiosSettingSnapshot {
     <# Read-only export of BIOS settings through HP's WMI interface (no HP software needed). Returns $null if the
        interface is not available. Password settings are never read. #>
     $ns = 'root\HP\InstrumentedBIOS'
+    $WhatIfPreference = $false    # read-only helper: under -WhatIf Windows PowerShell 5.1's script cmdlets (Get-FileHash, module auto-load) print instead of working
     $rows = New-Object System.Collections.Generic.List[object]
     try {
         foreach ($cls in 'HP_BIOSEnumeration', 'HP_BIOSString', 'HP_BIOSInteger', 'HP_BIOSOrderedList') {
@@ -284,7 +288,7 @@ try {
     Write-Host "Offered vs installed : $verdict   ($($manifest.bios.version) vs $installedText)"
     Write-Host "Payload integrity    : $(if ($problems.Count -eq 0) { 'OK, all files match the recorded SHA256' } else { 'FAILED' })"
     foreach ($p in $problems) { Write-Host "    - $p" }
-    Write-Host "BIOS settings export : $(if ($null -ne $settings) { "available ($($settings.Count) settings)" } else { 'NOT available through HP WMI' })"
+    Write-Host "BIOS settings export : $(if ($null -ne $settings) { "available ($(@($settings).Count) settings)" } else { 'NOT available through HP WMI' })"
     Write-Host "Flash command        : $($manifest.bios.silentInstall)   (from HP's CVA; the reboot is yours to trigger)"
     if ($stick.OnUsb) { Write-Host 'NOTE: Windows runs from a USB stick. The BIOS image is staged on THIS stick''s ESP; HP does not document this case.' }
 
