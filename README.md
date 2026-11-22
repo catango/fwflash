@@ -136,6 +136,60 @@ only recorded in `BUILDINFO.txt`, not verified.
 * With only the NVMe installed besides the stick, nothing else is needed. Take a backup first: a firmware
   flash can fail.
 
+## HP firmware update: BIOS and component firmware (ProDesk 600 G4 Desktop Mini)
+
+The stick can also carry HP's BIOS package for the **600 G4 DM** (platform ID `83EF`, BIOS family Q22). The
+package is fetched and verified **on the build PC**; the ProDesk needs no internet and nothing is flashed
+automatically.
+
+```powershell
+# 1. build PC: download + verify + unpack (dry run first: -WhatIf downloads nothing)
+.\Get-HpFirmwarePayload.ps1 -OutputDir .\hp-fw -WhatIf
+.\Get-HpFirmwarePayload.ps1 -OutputDir .\hp-fw
+
+# 2. put it on the stick together with everything else
+.\New-FwFlashStick.ps1 -IsoPath D:\Win11.iso -TargetDiskNumber 3 -HpFirmwareDir .\hp-fw
+
+# 3. on the ProDesk, over RDP, in an elevated PowerShell:
+powershell -ExecutionPolicy Bypass -File C:\Setup\fwupdate.ps1                    # report only
+powershell -ExecutionPolicy Bypass -File C:\Setup\fwupdate.ps1 -Mode Flash -WhatIf # all gates, no flash
+powershell -ExecutionPolicy Bypass -File C:\Setup\fwupdate.ps1 -Mode Flash         # types a confirmation, then stages the flash
+shutdown /r /t 5                                                                    # YOU restart; wait, it may reboot twice
+powershell -ExecutionPolicy Bypass -File C:\Setup\fwupdate.ps1 -Mode Verify        # version + BIOS settings diff
+```
+
+What the fetcher checks (it stops on the first failure): HP's CVA lists platform `83EF` and category BIOS;
+the SoftPaq SHA256 equals both the CVA and the value pinned in the script; the BIOS image inside equals the
+checksum in HP's own list (`ftp.hp.com/pub/pcbios/83EF/83EF.xml`). Default package: **sp156656, BIOS
+02.30.00** (it also carries Intel ME 12.0.96.2562, Super I/O, USB-C PD and PXE firmware; there is no separate
+I219 NIC firmware to flash). HP's list already has 02.35.00 as a raw image but without a SoftPaq or a
+confirmed way to flash it with this tool, so it is **not** used; pick another SoftPaq with `-BiosSoftPaq`
+only after checking its CVA.
+
+What `fwupdate.ps1 -Mode Flash` refuses: not Administrator; board ID not `83EF`; any payload file that does
+not match its recorded SHA256; the same or an older BIOS than the installed one; a flash command from the
+manifest that is not `<tool>.exe` plus plain single-letter switches including `-r` (no automatic reboot). It
+saves a read-only snapshot of the BIOS settings (HP WMI, no HP software needed), requires you to type
+`FLASH <version>` and then runs HP's silent command `HpFirmwareUpdRec.exe -s -b -r`. Exit code 3010 means
+"staged, restart needed"; everything else is reported and nothing is recorded as staged.
+
+**Read before flashing - what is NOT verified:**
+
+* HP does not document flashing from a Windows that runs from a **USB stick**. The BIOS image is staged on the
+  ESP of the running Windows, i.e. the stick (its ESP is 300 MB; a forum report, not an HP document, names 300 MB as the minimum). Keep the
+  stick plugged in and first in the boot order until the update has finished. Try it on a non-critical unit first.
+* The settings export through HP WMI (`root\HP\InstrumentedBIOS`) and the diff after the flash have not been
+  run on a ProDesk. If the export is not available the runner makes you type `NO BACKUP`: then **write down
+  boot order, VT-x/VT-d and Wake-on-LAN from F10 setup first** - a headless Proxmox host will not start if a
+  flash resets them. Whether settings survive a flash on this model is not documented.
+* Power loss during a flash can brick the board. Use a UPS or stable mains and do not power off.
+* Recovery (from HP's desktop BIOS recovery article, not tested here): power off, hold **Windows+B**, press
+  power for 2-3 s, keep holding about 40 s until the BIOS update screen appears; or use an HP recovery USB key
+  made on another PC.
+* BitLocker must be off (HP's tool exits 290 in silent mode otherwise); this stick never turns it on.
+
+Details and sources: [docs/RESEARCH.md](docs/RESEARCH.md) section 6.
+
 ## Using it
 
 1. Put the stick into the ProDesk, boot. First boot (specialize + OOBE + first-logon) takes several minutes.

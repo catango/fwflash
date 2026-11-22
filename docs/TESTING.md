@@ -16,6 +16,7 @@ output instead. Nothing in stages 1–3 can touch your USB SSD. Stage 4 erases i
 | 5 | First boot (Hyper-V-like check on a PC) | no | 30 min |
 | 6 | Verify over RDP, power-cycle / WoL | no | 20 min |
 | 7 | Cleanup | wipes it | 5 min |
+| 8 | HP BIOS / firmware flash on the ProDesk (optional) | no (changes the ProDesk) | 30 min |
 
 ---
 
@@ -344,6 +345,26 @@ Clear-Disk -Number 3 -RemoveData -RemoveOEM -Confirm:$false
 4. Restore the ProDesk BIOS boot order and reinstall the Proxmox NVMe if you removed it.
 
 ---
+
+## Stage 8 – HP BIOS / firmware on the ProDesk (optional, risky)
+
+Only after stages 5 and 6 worked on the ProDesk itself. This is the one stage that can brick hardware.
+
+1. **Build PC:** `.\Get-HpFirmwarePayload.ps1 -OutputDir .\hp-fw` and build the stick with `-HpFirmwareDir .\hp-fw`
+   (see the README section "HP firmware update"). Stop if the fetcher reports any mismatch.
+2. **Before you start:** write down the F10 settings (boot order, VT-x/VT-d, S5 Wake on LAN, power-on after
+   power loss); use a UPS or stable mains; keep a monitor and keyboard ready; know the Windows+B recovery steps.
+3. **Report:** `fwupdate.ps1` (no mode) shows board `83EF`, installed vs offered BIOS and "Payload integrity: OK".
+   Go / no-go: a different board ID or integrity failures mean stop.
+4. **Gates:** `fwupdate.ps1 -Mode Flash -WhatIf` must print "Gates passed" and the exact command, and start nothing.
+5. **Flash:** `fwupdate.ps1 -Mode Flash`, type the phrase. Expect exit code 3010 ("STAGED").
+   Then `shutdown /r /t 5` and wait several minutes without touching power. The machine may restart more than once;
+   the stick must stay first in the boot order.
+6. **Verify:** reconnect and run `fwupdate.ps1 -Mode Verify`: it should say VERIFIED and list any BIOS settings that
+   changed. Restore those in F10 setup. If it says NOT APPLIED the flash did not run: do not repeat blindly,
+   send me `C:\Setup\fwupdate-logs\*` instead.
+7. Save the output of `HpFirmwareUpdRec64.exe /?` from `C:\Setup\HpFirmware\bios\sp156656\` somewhere: it is HP's
+   authoritative switch list and is what the research could not read.
 
 ## What to send me if something fails
 

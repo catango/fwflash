@@ -7,8 +7,9 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). What it doe
 | Job | Runs on | What it proves |
 |---|---|---|
 | `lint` | ubuntu | every `.ps1`/`.psd1` parses; PSScriptAnalyzer incl. **Windows PowerShell 5.1 syntax compatibility** (`PSUseCompatibleSyntax`) |
-| `unit` | windows-latest (**Windows PowerShell 5.1** and pwsh) + ubuntu (pwsh) | the 119 Pester tests: parameters, escaping, templates, disk guards, mocked `-WhatIf`/abort flows |
-| `image` | windows-latest, or your own runner | builds a real VHDX from **your ISO** with the tool (Windows PowerShell 5.1), then `Test-FwFlashImage.ps1` verifies it offline (layout, boot files, BCD, registry, rendered unattend/firstlogon, no secrets in `BUILDINFO.txt`); then, **only if Hyper-V is usable**, boots it in a Gen2 VM via `Test-FwFlashVhdx.ps1` |
+| `unit` | windows-latest (**Windows PowerShell 5.1** and pwsh) + ubuntu (pwsh) | the Pester tests: parameters, escaping, templates, disk guards, mocked `-WhatIf`/abort flows |
+| `image` | windows-latest, or your own runner | builds a real VHDX from **your ISO** with the tool (Windows PowerShell 5.1, including the HP firmware payload), then `Test-FwFlashImage.ps1` verifies it offline (layout, boot files, BCD, registry, rendered unattend/firstlogon, no secrets in `BUILDINFO.txt`); then, **only if Hyper-V is usable**, boots it in a Gen2 VM via `Test-FwFlashVhdx.ps1` |
+| `firmware` | windows-latest | downloads the **real HP package** (sp156656), verifies it against HP's CVA and BIOS list, unpacks it with `expand.exe`, and proves the on-stick runner **refuses to flash** a machine that is not the ProDesk (a hosted VM has another board ID). Needs internet access to `ftp.hp.com` and no secrets |
 | `release` | ubuntu, on a `v*` tag | publishes `fwflash-<tag>.zip` + `SHA256SUMS`, with a table saying what was actually tested |
 | `boot-test` (separate workflow, manual) | your self-hosted Windows runner with Hyper-V | on demand: build → offline verify → boot in a Gen2 VM → assert; **fails** instead of skipping when Hyper-V is missing |
 
