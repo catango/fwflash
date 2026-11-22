@@ -158,15 +158,22 @@ Describe 'Hide-Secret' {
 }
 
 Describe 'New-StickLayout' {
-    BeforeAll { Initialize-FwFlashStub }
+    BeforeAll {
+        Initialize-FwFlashStub
+        # The real Format-Volume has dynamic parameters and types -Partition as CimInstance, which a mocked
+        # partition object cannot satisfy. A plain function with the same name takes precedence over the
+        # cmdlet and can be mocked freely; it is removed again in AfterAll.
+        Set-Item -Path function:global:Format-Volume -Value ([scriptblock]::Create(
+            '[CmdletBinding(SupportsShouldProcess)] param($Partition, $FileSystem, $NewFileSystemLabel)'))
+    }
+    AfterAll { Remove-Item -Path function:global:Format-Volume -ErrorAction SilentlyContinue }
     BeforeEach {
         Mock Initialize-Disk { }
         # what Initialize-Disk really does on GPT: it adds a 16 MB MSR first
         Mock Get-Partition { [pscustomobject]@{ PartitionNumber = 1; Type = 'Reserved'; Size = 16MB } }
         Mock Remove-Partition { }
         Mock New-Partition { [pscustomobject]@{ PartitionNumber = 9; DriveLetter = 'Z' } }
-        # real Format-Volume types -Partition as CimInstance; accept the mocked partition objects
-        Mock Format-Volume -RemoveParameterType 'Partition' { }
+        Mock Format-Volume { }
     }
     It 'removes the automatically created MSR before creating ESP, MSR and Windows partitions' {
         $r = New-StickLayout -DiskNumber 3
