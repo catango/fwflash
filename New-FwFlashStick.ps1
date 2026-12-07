@@ -27,7 +27,19 @@
         The finished stick DOES contain them in plaintext: wipe it after use.
 
 .PARAMETER IsoPath
-    Windows ISO file.
+    Windows ISO file. Give either this or -IsoUrl.
+.PARAMETER IsoUrl
+    Download the ISO from your private image host (Cloudflare R2 behind a token-gated Worker, docs/CLOUDFLARE.md)
+    with Get-FwFlashIso.ps1 instead of using a local file. Resumes interrupted transfers, verifies SHA256 and
+    reuses a verified copy in -IsoCacheDir. Also runs under -WhatIf (the edition check needs the ISO).
+.PARAMETER IsoSha256
+    Expected SHA256 of the downloaded ISO. Without it the manifest <IsoUrl>.json on the server is used; pin it
+    for a stricter check.
+.PARAMETER IsoToken
+    SecureString bearer token for the image host (default: environment variable FWFLASH_IMAGE_TOKEN).
+.PARAMETER IsoCacheDir
+    Download / cache folder for -IsoUrl (default %TEMP%\fwflash-iso). Must not be on the disk you are about to
+    wipe (the host-disk guard refuses that).
 .PARAMETER Edition
     Image name as listed by Get-WindowsImage (default 'Windows 11 Pro'). Exact,
     case-insensitive match; the available editions are listed on mismatch.
@@ -75,14 +87,27 @@
     .\New-FwFlashStick.ps1 -IsoPath D:\Win11.iso -VhdxPath C:\vm\fw.vhdx -TailscaleAuthKey (Read-Host -AsSecureString)
 .EXAMPLE
     .\New-FwFlashStick.ps1 -IsoPath D:\Win11.iso -PostProcessOnly -WindowsDriveLetter E
+.EXAMPLE
+    .\New-FwFlashStick.ps1 -IsoUrl https://images.example.com/windows.iso -IsoToken (Read-Host -AsSecureString) -TargetDiskNumber 3
+    Pulls the ISO from your Cloudflare-hosted image (hash from the server manifest), then builds the stick.
 .NOTES
     Requires an elevated Windows PowerShell 5.1+ on Windows 10/11 x64.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High', DefaultParameterSetName = 'Disk')]
 param(
-    [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$IsoPath,
+
+    [ValidateNotNullOrEmpty()]
+    [string]$IsoUrl,
+
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string]$IsoSha256,
+
+    [securestring]$IsoToken,
+
+    [ValidateNotNullOrEmpty()]
+    [string]$IsoCacheDir,
 
     [ValidateNotNullOrEmpty()]
     [string]$Edition = 'Windows 11 Pro',
@@ -535,6 +560,20 @@ try {
     Test-Prerequisite
 
     # ---- inputs -------------------------------------------------------------------------
+    if ($IsoPath -and $IsoUrl) { throw 'Give either -IsoPath or -IsoUrl, not both.' }
+    if (-not $IsoPath -and -not $IsoUrl) { throw 'Give -IsoPath (local ISO) or -IsoUrl (download, see docs/CLOUDFLARE.md).' }
+    if (-not $IsoUrl -and ($IsoSha256 -or $IsoToken -or $IsoCacheDir)) { throw '-IsoSha256, -IsoToken and -IsoCacheDir only apply together with -IsoUrl.' }
+    if ($IsoUrl) {
+        $fetcher = Join-Path $PSScriptRoot 'Get-FwFlashIso.ps1'
+        if (-not (Test-Path -LiteralPath $fetcher -PathType Leaf)) { throw "Get-FwFlashIso.ps1 not found next to the builder: $fetcher" }
+        $fetch = @{ Url = $IsoUrl; WhatIf = $false; Confirm = $false }
+        if ($IsoSha256)   { $fetch.Sha256 = $IsoSha256 }
+        if ($IsoToken)    { $fetch.Token = $IsoToken }
+        if ($IsoCacheDir) { $fetch.OutputDir = $IsoCacheDir }
+        Write-Host 'Fetching the ISO from the image host (Get-FwFlashIso.ps1) ...'
+        $IsoPath = @(& $fetcher @fetch) | Where-Object { $_ -is [string] } | Select-Object -Last 1
+        if (-not $IsoPath) { throw 'Get-FwFlashIso.ps1 returned no ISO path.' }
+    }
     if (-not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) { throw "ISO not found: $IsoPath" }
     $isoFull = (Resolve-Path -LiteralPath $IsoPath).ProviderPath
     $templateDir = Join-Path $PSScriptRoot 'templates'

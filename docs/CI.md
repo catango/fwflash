@@ -37,12 +37,14 @@ If you later want a downloadable secret-free base image, that is a separate feat
 ## One-time setup
 
 1. Put the repo on GitHub (**private** is strongly recommended).
-2. Host your Windows 11 ISO somewhere only you can read, e.g. a private Azure blob/S3 object, and create a time-limited
-   read link (SAS / presigned URL, valid for as long as you want CI to work, e.g. 12 months).
-   Microsoft offers no stable download URL for a Pro ISO, so the workflow cannot fetch it itself.
+2. Host your Windows 11 ISO in a private Cloudflare R2 bucket behind a token-gated Worker and import it with the
+   `import-image` workflow – one-time setup in [CLOUDFLARE.md](CLOUDFLARE.md). Microsoft offers no stable download URL for a
+   Pro ISO, so the workflow cannot fetch it from Microsoft itself.
 3. Repository → *Settings → Secrets and variables → Actions*:
-   * **Secret** `ISO_URL` – the direct HTTPS link to the ISO.
-   * **Variable** `ISO_SHA256` – SHA256 of the ISO (`Get-FileHash C:\iso\Win11_x64.iso`).
+   * **Secret** `ISO_URL` – the image URL, e.g. `https://images.example.com/windows.iso`.
+   * **Secret** `ISO_TOKEN` – the bearer token of the image Worker (`IMAGE_TOKEN`; leave unset for a signed/public URL).
+   * **Variable** `ISO_SHA256` – SHA256 of the ISO (printed by the import run; or `Get-FileHash C:\iso\Win11_x64.iso`). CI pins it,
+     so a swapped object in the bucket fails the build.
    * Optional **Variable** `ISO_EDITION` – exact image name if not `Windows 11 Pro`.
 4. **Alternative for a self-hosted runner:** set the variable `ISO_PATH` to the ISO's path *on the runner machine*
    (e.g. `D:\iso\Win11_x64.iso`). It takes precedence over `ISO_URL`, nothing is downloaded or cached, and the
@@ -50,7 +52,8 @@ If you later want a downloadable secret-free base image, that is a separate feat
    On a GitHub-hosted runner `ISO_PATH` makes the job fail ("ISO_PATH not found") – leave it unset there.
 5. Without `ISO_PATH` or `ISO_URL`+`ISO_SHA256` the `image` job still runs but skips with a notice; lint and unit tests always run.
 
-The ISO is cached by SHA256 (`actions/cache`, ~5–6 GB of the 10 GB per-repo cache limit); a cache miss re-downloads it.
+The job downloads the ISO with `Get-FwFlashIso.ps1` (resumable, SHA256-verified). There is no `actions/cache` step any more: R2 has no egress fee,
+and the ~5–6 GB it used to take is left free in the 10 GB per-repo cache limit. The `worker` job runs the Worker's tests (`npm test`).
 
 ## Hyper-V boot test
 

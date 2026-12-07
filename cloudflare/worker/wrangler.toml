@@ -1,0 +1,19 @@
+# Cloudflare Worker that serves the private R2 bucket with a bearer token (docs/CLOUDFLARE.md).
+# __HOSTNAME__ is replaced by the deploy-worker workflow from the repository variable CF_IMAGE_HOSTNAME;
+# if you deploy by hand, edit it (the hostname must belong to a zone in your Cloudflare account).
+name = "fwflash-images"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = false          # no *.workers.dev address: only the custom domain below
+preview_urls = false
+
+routes = [
+  { pattern = "__HOSTNAME__", custom_domain = true },
+]
+
+[[r2_buckets]]
+binding = "IMAGES"
+bucket_name = "fwflash-images"
+
+[observability]
+enabled = false

@@ -1,0 +1,62 @@
+# Deploys the token-gated image Worker (cloudflare/worker) to your Cloudflare account. Manual only.
+#
+# Secrets:   CLOUDFLARE_API_TOKEN (Workers Scripts: Edit; Zone: Workers Routes/DNS: Edit for the zone),
+#            CLOUDFLARE_ACCOUNT_ID, IMAGE_TOKEN (the bearer token builders and CI present; >= 16 chars).
+#            To rotate: wrangler secret put IMAGE_TOKEN_NEXT, switch clients, then update IMAGE_TOKEN and delete _NEXT.
+# Variables: CF_IMAGE_HOSTNAME, e.g. images.example.com (a hostname in a zone of this Cloudflare account)
+
+name: deploy-worker
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: image-import
+    defaults:
+      run:
+        working-directory: cloudflare/worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Put the hostname into wrangler.toml
+        env:
+          HOST: ${{ vars.CF_IMAGE_HOSTNAME }}
+        run: |
+          [[ "$HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] && [[ "$HOST" == *.* ]] || { echo "::error::Set the repository variable CF_IMAGE_HOSTNAME (e.g. images.example.com)"; exit 1; }
+          sed -i "s/__HOSTNAME__/$HOST/" wrangler.toml
+      - name: Deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: cloudflare/worker
+          wranglerVersion: '4'
+          command: deploy
+          secrets: |
+            IMAGE_TOKEN
+        env:
+          IMAGE_TOKEN: ${{ secrets.IMAGE_TOKEN }}

@@ -67,7 +67,91 @@ function New-PatchedBuilderCopy {
     $patched = [regex]::Replace($src, $pattern, '    # Test-Prerequisite (disabled in tests)')
     $null = New-Item -ItemType Directory -Path $Directory -Force
     Copy-Item -Path (Join-Path $script:RepoRoot 'templates') -Destination $Directory -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Get-FwFlashIso.ps1') -Destination $Directory -Force
     $dest = Join-Path $Directory 'New-FwFlashStick.ps1'
     Set-Content -LiteralPath $dest -Value $patched -Encoding UTF8
     return $dest
+}
+
+# ---- local image server (HttpListener in a background runspace) --------------------------
+# Serves one file at /<Name> and an optional manifest at /<Name>.json, with bearer-token check and HTTP Range
+# support, so Get-FwFlashIso.ps1 can be tested end to end without a network. Options:
+#   -DropFirstAfter N  the first body transfer is cut after N bytes (connection aborted) -> exercises resume
+#   -IgnoreRange       always answers 200 with the full body (server without Range support)
+function Start-TestImageServer {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string]$Name = 'windows.iso',
+        [string]$Token,
+        [string]$ManifestJson,
+        [long]$DropFirstAfter = 0,
+        [switch]$IgnoreRange
+    )
+    $state = [hashtable]::Synchronized(@{ Ready = $false; Error = $null; Requests = 0; RangeHeaders = (New-Object System.Collections.ArrayList) })
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript({
+        param($file, $name, $token, $manifest, $drop, $ignoreRange, $state)
+        $listener = $null
+        try {
+            for ($try = 0; $try -lt 20 -and -not $listener; $try++) {
+                $port = Get-Random -Minimum 20000 -Maximum 60000
+                $l = New-Object System.Net.HttpListener
+                $l.Prefixes.Add("http://localhost:$port/")
+                try { $l.Start(); $listener = $l; $state.Port = $port } catch { $l.Close() }
+            }
+            if (-not $listener) { throw 'no free port' }
+            $state.Listener = $listener
+            $state.Ready = $true
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            while ($listener.IsListening) {
+                $ctx = $listener.GetContext()
+                $req = $ctx.Request; $res = $ctx.Response
+                try {
+                    $state.Requests++
+                    $path = $req.Url.AbsolutePath
+                    if ($token -and $req.Headers['Authorization'] -ne "Bearer $token") { $res.StatusCode = 401; $res.Close(); continue }
+                    if ($path -eq "/$name.json" -and $manifest) {
+                        $b = [System.Text.Encoding]::UTF8.GetBytes($manifest)
+                        $res.ContentType = 'application/json'; $res.ContentLength64 = $b.Length
+                        $res.OutputStream.Write($b, 0, $b.Length); $res.Close(); continue
+                    }
+                    if ($path -ne "/$name") { $res.StatusCode = 404; $res.Close(); continue }
+                    $start = 0L
+                    $rh = $req.Headers['Range']
+                    if ($rh) { [void]$state.RangeHeaders.Add($rh) }
+                    if ($rh -and -not $ignoreRange -and $rh -match '^bytes=(\d+)-$') { $start = [long]$Matches[1] }
+                    if ($start -ge $bytes.Length) { $res.StatusCode = 416; $res.Close(); continue }
+                    $count = $bytes.Length - $start
+                    if ($start -gt 0) {
+                        $res.StatusCode = 206
+                        $res.AddHeader('Content-Range', "bytes $start-$($bytes.Length - 1)/$($bytes.Length)")
+                    }
+                    $res.ContentLength64 = $count
+                    if ($req.HttpMethod -eq 'HEAD') { $res.Close(); continue }
+                    if ($drop -gt 0 -and -not $state.Dropped) {
+                        $state.Dropped = $true
+                        $res.OutputStream.Write($bytes, [int]$start, [int][math]::Min($drop, $count))
+                        $res.OutputStream.Flush()
+                        $res.Abort(); continue
+                    }
+                    $res.OutputStream.Write($bytes, [int]$start, [int]$count)
+                    $res.Close()
+                }
+                catch { try { $res.Abort() } catch { } }
+            }
+        }
+        catch { if (-not $state.Ready) { $state.Error = $_.Exception.Message } }
+    }).AddArgument($FilePath).AddArgument($Name).AddArgument($Token).AddArgument($ManifestJson).AddArgument($DropFirstAfter).AddArgument([bool]$IgnoreRange).AddArgument($state)
+    $handle = $ps.BeginInvoke()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $state.Ready -and -not $state.Error -and $sw.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 50 }
+    if (-not $state.Ready) { throw "test image server did not start: $($state.Error)" }
+    return [pscustomobject]@{ Url = "http://localhost:$($state.Port)/$Name"; State = $state; PowerShell = $ps; Handle = $handle }
+}
+
+function Stop-TestImageServer {
+    param($Server)
+    if (-not $Server) { return }
+    try { $Server.State.Listener.Stop(); $Server.State.Listener.Close() } catch { }
+    try { $Server.PowerShell.Stop(); $Server.PowerShell.Dispose() } catch { }
 }
