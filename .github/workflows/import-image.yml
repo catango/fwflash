@@ -36,6 +36,10 @@ on:
         description: 'Delete other objects first when the free 10 GB would be exceeded (the image is unavailable until the upload ends)'
         type: boolean
         default: false
+      verify_only:
+        description: 'Only run the Worker check against the object already in R2 (no download, no upload); for diagnosing the custom domain'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +66,7 @@ jobs:
           IN_URL: ${{ inputs.source_url }}
           IN_SHA: ${{ inputs.sha256 }}
           IN_KEY: ${{ inputs.object_key }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
           SEC_URL: ${{ secrets.IMPORT_SOURCE_URL }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_KEY: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -69,6 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           src="${IN_URL:-$SEC_URL}"
+          if [ "$VERIFY_ONLY" = "true" ] && [ -z "$src" ]; then src="https://verify-only.invalid/none"; fi
           [ -n "$src" ] || { echo "::error::No source: give source_url or set the secret IMPORT_SOURCE_URL"; exit 1; }
           echo "::add-mask::$src"
           case "$src" in https://*) ;; *) echo "::error::The source URL must be https"; exit 1;; esac
@@ -85,6 +91,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Download the ISO
+        if: ${{ !inputs.verify_only }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/import"
@@ -102,6 +109,7 @@ jobs:
           df -h "$RUNNER_TEMP" | tail -1
 
       - name: Verify SHA256
+        if: ${{ !inputs.verify_only }}
         run: |
           set -euo pipefail
           got="$(sha256sum "$ISO_FILE" | cut -d' ' -f1)"
@@ -109,6 +117,7 @@ jobs:
           echo "sha256 ok: $got ($ISO_SIZE bytes)"
 
       - name: Prove it is a Windows install ISO with the wanted edition
+        if: ${{ !inputs.verify_only }}
         env:
           WANT_EDITION: ${{ inputs.edition }}
         run: |
@@ -131,6 +140,7 @@ jobs:
           echo "edition ok: $WANT_EDITION"
 
       - name: Check the free R2 quota
+        if: ${{ !inputs.verify_only }}
         env:
           KEY: ${{ inputs.object_key }}
           REPLACE: ${{ inputs.replace_existing }}
@@ -158,6 +168,7 @@ jobs:
           fi
 
       - name: Upload to R2
+        if: ${{ !inputs.verify_only }}
         env:
           KEY: ${{ inputs.object_key }}
         run: |
@@ -172,6 +183,7 @@ jobs:
           echo "uploaded $KEY ($size bytes)"
 
       - name: Write the manifest
+        if: ${{ !inputs.verify_only }}
         env:
           KEY: ${{ inputs.object_key }}
           EDITION: ${{ inputs.edition }}
@@ -193,16 +205,22 @@ jobs:
           set -euo pipefail
           if [ -z "$HOST" ] || [ -z "$TOKEN" ]; then echo "CF_IMAGE_HOSTNAME / IMAGE_TOKEN not set: skipping the Worker check"; exit 0; fi
           echo "::add-mask::$TOKEN"
-          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Range: bytes=0-0' "https://$HOST/$KEY")
-          [ "$code" = "206" ] || { echo "::error::Worker answered HTTP $code for a ranged GET (expected 206)"; exit 1; }
-          noauth=$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/$KEY")
-          [ "$noauth" = "401" ] || { echo "::error::Worker answered HTTP $noauth without a token (expected 401)"; exit 1; }
-          got=$(curl -s -H "Authorization: Bearer $TOKEN" "https://$HOST/$KEY.json" | jq -r .sha256)
+          req() { curl -sS --max-time 60 -D "$RUNNER_TEMP/h.txt" -o "$RUNNER_TEMP/b.txt" -w '%{http_code}' "$@"; }
+          show() {   # what answered? (a Cloudflare challenge / WAF block looks different from the Worker's own replies)
+            echo "--- response headers (selected)"
+            grep -iE '^(HTTP|server|cf-ray|cf-mitigated|content-type|www-authenticate)' "$RUNNER_TEMP/h.txt" || true
+            echo "--- body (first 300 bytes)"; head -c 300 "$RUNNER_TEMP/b.txt" || true; echo
+          }
+          code=$(req -H "Authorization: Bearer $TOKEN" -H 'Range: bytes=0-0' "https://$HOST/$KEY")
+          if [ "$code" != "206" ]; then show; echo "::error::Worker answered HTTP $code for a ranged GET with the token (expected 206). The Worker itself never answers 403: look for a Cloudflare Bot Fight Mode / WAF / Browser Integrity Check block (cf-mitigated header above)"; exit 1; fi
+          noauth=$(req "https://$HOST/$KEY")
+          if [ "$noauth" != "401" ]; then show; echo "::error::Worker answered HTTP $noauth without a token (expected 401)"; exit 1; fi
+          got=$(curl -sS --max-time 60 -H "Authorization: Bearer $TOKEN" "https://$HOST/$KEY.json" | jq -r .sha256)
           [ "$got" = "$WANT_SHA" ] || { echo "::error::Manifest served by the Worker has sha256 $got"; exit 1; }
           echo "Worker serves the new image (206 with token, 401 without, manifest matches)"
 
       - name: Summary
-        if: success()
+        if: success() && !inputs.verify_only
         env:
           KEY: ${{ inputs.object_key }}
           EDITION: ${{ inputs.edition }}
