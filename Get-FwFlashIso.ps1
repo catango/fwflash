@@ -212,13 +212,15 @@ function Get-ImageManifest {
     param([Parameter(Mandatory = $true)]$Client, [Parameter(Mandatory = $true)][uri]$Uri, [string]$TokenPlain, [long]$MinBytes = 1GB)
     $mUri = Get-ManifestUri $Uri
     $req = New-ImageRequest -Uri $mUri -TokenPlain $TokenPlain
-    $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
+    $resp = $Client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
     # 401 to a request that carried a token means the token is wrong (the Worker answers 401); stop here with a clear message
     if ($TokenPlain -and [int]$resp.StatusCode -eq 401) { Test-ImageResponse -Response $resp -Uri $mUri }
     if (-not $resp.IsSuccessStatusCode) {
         Write-Host "No manifest at $(Get-SafeUrl $mUri) (HTTP $([int]$resp.StatusCode))."
         return $null
     }
+    $mLen = $resp.Content.Headers.ContentLength
+    if ($null -ne $mLen -and $mLen -gt 1MB) { throw "The manifest at $(Get-SafeUrl $mUri) is $mLen bytes: not a manifest." }
     return (ConvertFrom-ImageManifest -Text $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() -MinBytes $MinBytes)
 }
 
@@ -226,8 +228,14 @@ function Get-ImageSize {
     <# Size of the image: HEAD first; servers that refuse HEAD (some signed-link CDNs) get a one-byte ranged GET, whose
        Content-Range carries the total. #>
     param([Parameter(Mandatory = $true)]$Client, [Parameter(Mandatory = $true)][uri]$Uri, [string]$TokenPlain)
-    $head = $Client.SendAsync((New-ImageRequest -Uri $Uri -Method 'HEAD' -TokenPlain $TokenPlain)).GetAwaiter().GetResult()
-    if ($head.IsSuccessStatusCode -and $null -ne $head.Content.Headers.ContentLength) { return [long]$head.Content.Headers.ContentLength }
+    # ResponseHeadersRead everywhere: the default buffers the body, and a server that answers HEAD with the whole ISO
+    # overflows HttpClient's 2 GB buffer ("Cannot write more bytes to the buffer than the configured maximum")
+    $head = $Client.SendAsync((New-ImageRequest -Uri $Uri -Method 'HEAD' -TokenPlain $TokenPlain), [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    $headLen = $null
+    if ($head.IsSuccessStatusCode) { $headLen = $head.Content.Headers.ContentLength }
+    $headStatus = [int]$head.StatusCode
+    $head.Dispose()
+    if ($null -ne $headLen) { return [long]$headLen }
 
     $req = New-ImageRequest -Uri $Uri -TokenPlain $TokenPlain
     [void]$req.Headers.TryAddWithoutValidation('Range', 'bytes=0-0')
@@ -237,7 +245,7 @@ function Get-ImageSize {
         $cr = $resp.Content.Headers.ContentRange
         if ([int]$resp.StatusCode -eq 206 -and $null -ne $cr -and $cr.HasLength) { return [long]$cr.Length }
         if ($resp.IsSuccessStatusCode -and $null -ne $resp.Content.Headers.ContentLength -and [int]$resp.StatusCode -eq 200) { return [long]$resp.Content.Headers.ContentLength }
-        throw "Cannot determine the image size from $(Get-SafeUrl $Uri) (HEAD: HTTP $([int]$head.StatusCode), ranged GET: HTTP $([int]$resp.StatusCode)). Is the link expired?"
+        throw "Cannot determine the image size from $(Get-SafeUrl $Uri) (HEAD: HTTP $headStatus, ranged GET: HTTP $([int]$resp.StatusCode)). Is the link expired?"
     }
     finally { $resp.Dispose() }
 }
