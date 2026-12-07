@@ -1,4 +1,41 @@
-# Tool versions for this project. Install with: mise install
+# Tool versions for this project. Install with: mise install   (then: mise run setup)
 [tools]
-# node = "lts"
-# python = "3.13"
+node = "22"            # Worker tests (cloudflare/worker)
+powershell = "latest"  # pwsh: Pester tests, PSScriptAnalyzer
+actionlint = "latest"  # workflow lint
+
+[env]
+# no libicu in this environment: PowerShell needs invariant globalization
+DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = "1"
+DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+POWERSHELL_TELEMETRY_OPTOUT = "1"
+# project-local PowerShell modules (Pester, PSScriptAnalyzer), filled by `mise run setup`
+PSModulePath = "{{config_root}}/.psmodules"
+
+[tasks.setup]
+description = "Download Pester and PSScriptAnalyzer into .psmodules (Install-Module does not work here)"
+run = """
+set -e
+mkdir -p .psmodules
+get() { # name version
+  [ -d ".psmodules/$1/$2" ] && return 0
+  mkdir -p ".psmodules/$1/$2"
+  curl -fsSL -o "/tmp/$1.zip" "https://www.powershellgallery.com/api/v2/package/$1/$2"
+  unzip -q -o "/tmp/$1.zip" -d ".psmodules/$1/$2"; rm -f "/tmp/$1.zip"
+}
+get Pester 5.7.1
+get PSScriptAnalyzer 1.24.0
+"""
+
+[tasks.test]
+description = "Pester tests (all of tests/)"
+run = "pwsh -NoProfile -File scripts/test.ps1"
+
+[tasks.lint]
+description = "PSScriptAnalyzer (CI settings) and actionlint"
+run = ["pwsh -NoProfile -File scripts/lint.ps1", "actionlint .github/workflows/*.yml"]
+
+[tasks.test-worker]
+description = "Node tests of the Cloudflare Worker"
+dir = "cloudflare/worker"
+run = "npm test"

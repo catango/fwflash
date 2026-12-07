@@ -132,6 +132,44 @@ Describe 'builder control flow (mocked)' {
         $out | Should -Match 'fwupdate\.ps1'
         Should -Invoke Clear-Disk -Times 0 -Exactly
     }
+    Context 'ISO from the image host (-IsoUrl)' {
+        BeforeEach {
+            # stand-in for Get-FwFlashIso.ps1: records how it was called and returns the fake ISO
+            $script:FetchLog = Join-Path $TestDrive 'fetch-args.txt'
+            Remove-Item $script:FetchLog -ErrorAction SilentlyContinue
+            $stub = @"
+[CmdletBinding(SupportsShouldProcess = `$true)]
+param([string]`$Url, [string]`$Sha256, [securestring]`$Token, [string]`$OutputDir)
+"url=`$Url|sha=`$Sha256|token=`$(if (`$Token) { 'yes' } else { 'no' })|out=`$OutputDir|whatif=`$WhatIfPreference" | Set-Content -LiteralPath '$($script:FetchLog)'
+'$($script:Iso)'
+"@
+            Set-Content -LiteralPath (Join-Path (Split-Path $script:Builder) 'Get-FwFlashIso.ps1') -Value $stub
+            $script:isoUrlArgs = @{ AdminPassword = $script:Pw; TailscaleAuthKey = $script:Key; TailscaleMsiPath = $script:Msi }
+        }
+        It 'downloads first, then builds from the downloaded file (the fetch is never -WhatIf)' {
+            $tok = ConvertTo-SecureString 'tok-0123456789abcdef0123456789' -AsPlainText -Force
+            $out = & $script:Builder @script:isoUrlArgs -IsoUrl 'https://img.example.com/windows.iso' -IsoToken $tok -IsoSha256 ('ab' * 32) -IsoCacheDir 'X:\cache' -TargetDiskNumber 3 -WhatIf 6>&1 | Out-String
+            $out | Should -Match 'Fetching the ISO from the image host'
+            $out | Should -Match 'Image: Windows 11 Pro \(index 2\)'
+            $line = Get-Content -LiteralPath $script:FetchLog -Raw
+            $line | Should -Match 'url=https://img\.example\.com/windows\.iso'
+            $line | Should -Match "sha=$('ab' * 32)"
+            $line | Should -Match 'token=yes'
+            $line | Should -Match 'out=X:\\cache'
+            $line | Should -Match 'whatif=False'
+            Should -Invoke Clear-Disk -Times 0 -Exactly
+        }
+        It 'refuses -IsoPath together with -IsoUrl' {
+            { & $script:Builder @script:isoUrlArgs -IsoPath $script:Iso -IsoUrl 'https://img.example.com/windows.iso' -TargetDiskNumber 3 -WhatIf } | Should -Throw '*not both*'
+        }
+        It 'needs one of -IsoPath / -IsoUrl' {
+            { & $script:Builder @script:isoUrlArgs -TargetDiskNumber 3 -WhatIf } | Should -Throw '*Give -IsoPath*'
+        }
+        It 'refuses -IsoSha256 / -IsoCacheDir without -IsoUrl' {
+            { & $script:Builder @script:isoUrlArgs -IsoPath $script:Iso -IsoSha256 ('ab' * 32) -TargetDiskNumber 3 -WhatIf } | Should -Throw '*only apply together with -IsoUrl*'
+            { & $script:Builder @script:isoUrlArgs -IsoPath $script:Iso -IsoCacheDir 'X:\c' -TargetDiskNumber 3 -WhatIf } | Should -Throw '*only apply together with -IsoUrl*'
+        }
+    }
     It 'rejects a short admin password' {
         $c = @{ IsoPath = $script:Iso; AdminPassword = (ConvertTo-SecureString 'short' -AsPlainText -Force) }
         { & $script:Builder @c -TargetDiskNumber 3 -WhatIf } | Should -Throw '*at least 8*'

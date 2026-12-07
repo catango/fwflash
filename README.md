@@ -20,6 +20,8 @@ running Proxmox VE. Automating DiskMaster / flashing / anything on the Proxmox s
 | `templates/unattend.xml`, `templates/firstlogon.ps1` | templates with `{{PLACEHOLDER}}`s |
 | `tests/*.Tests.ps1` | Pester 5 tests |
 | `docs/RESEARCH.md` | findings and sources behind the design |
+| `Get-FwFlashIso.ps1` | pulls the ISO from your private Cloudflare R2 image host (resumable, SHA256); used by `-IsoUrl` and CI, see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) |
+| `cloudflare/worker/` | the token-gated Worker in front of the R2 bucket (tested with `npm test`) |
 | `Test-FwFlashImage.ps1` | offline verification of a built VHDX (layout, boot files, registry, rendered files) |
 | `.github/workflows/ci.yml`, `docs/CI.md` | automated lint/test/build/release |
 
@@ -27,7 +29,9 @@ running Proxmox VE. Automating DiskMaster / flashing / anything on the Proxmox s
 
 * Build PC: Windows 10/11 Pro x64, **elevated** Windows PowerShell 5.1 (or PowerShell 7), DISM and
   Storage modules (inbox), `bcdboot.exe`. No other modules (Pester 5 only for the tests).
-* A Windows 10/11 x64 ISO containing `sources\install.wim` (preferred) or `install.esd`.
+* A Windows 10/11 x64 ISO containing `sources\install.wim` (preferred) or `install.esd` – a local file (`-IsoPath`) or, after a
+  one-time import into your own Cloudflare R2 bucket, pulled during the build (`-IsoUrl https://images.example.com/windows.iso -IsoToken ...`,
+  [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)).
 * **A USB SSD (or NVMe in a USB enclosure) on a direct USB 3 port.** Ordinary flash sticks are
   often far too slow to run Windows from; if the stick is flagged *removable*, Windows may also
   treat it as a "portable OS" (no Store, no Reset). It still boots.

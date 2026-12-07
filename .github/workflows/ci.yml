@@ -2,13 +2,15 @@
 #
 #   lint     parse + PSScriptAnalyzer (incl. Windows PowerShell 5.1 syntax compatibility)
 #   unit     Pester 5 on Windows PowerShell 5.1, pwsh on Windows and pwsh on Linux
+#   worker   node tests of the Cloudflare Worker that serves the image
 #   image    builds a real VHDX from YOUR Windows ISO with the tool, verifies it offline and - only where Hyper-V
 #            is available - boots it in a Gen2 VM and checks the unattended configuration
 #   firmware downloads the real HP BIOS package, verifies/unpacks it, and checks that the on-stick runner refuses to
 #            flash a machine that is not the ProDesk (no ISO needed)
 #   release  on a v* tag: publishes the tested tool as a ZIP with SHA256SUMS (no image, no secrets)
 #
-# The ISO is never stored in the repo: set the secret ISO_URL and the variable ISO_SHA256 (see docs/CI.md).
+# The ISO is never stored in the repo: it lives in your private Cloudflare R2 bucket (docs/CLOUDFLARE.md). Set the secrets
+# ISO_URL + ISO_TOKEN and the variable ISO_SHA256 (see docs/CI.md).
 # No password or Tailscale key is ever given to this workflow; the image job uses a random throw-away password.
 
 name: ci
@@ -65,6 +67,7 @@ jobs:
           - { id: pwsh-windows, os: windows-latest, shell: pwsh }
           - { id: pwsh-linux,   os: ubuntu-latest,  shell: pwsh }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20       # a hung test must fail the job, not block it for hours
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -91,6 +94,19 @@ jobs:
           path: pester-${{ matrix.id }}.xml
           retention-days: 14
 
+  worker:
+    # the token-gated R2 image Worker (cloudflare/worker): auth, Range/resume, key filtering
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+
   image:
     needs: unit
     # Hosted runners usually have no Hyper-V. To also run the VM boot test, register a self-hosted Windows runner
@@ -105,7 +121,8 @@ jobs:
       run:
         shell: powershell
     env:
-      ISO_URL: ${{ secrets.ISO_URL }}
+      ISO_URL: ${{ secrets.ISO_URL }}        # https://<your image hostname>/windows.iso (docs/CLOUDFLARE.md)
+      ISO_TOKEN: ${{ secrets.ISO_TOKEN }}    # bearer token of the image Worker (empty for a signed/public URL)
       ISO_SHA256: ${{ vars.ISO_SHA256 }}
       ISO_PATH: ${{ vars.ISO_PATH }}      # local ISO on a self-hosted runner; takes precedence over ISO_URL
       ISO_EDITION: ${{ vars.ISO_EDITION || 'Windows 11 Pro' }}
@@ -127,14 +144,7 @@ jobs:
             Write-Host '::notice title=Image test skipped::Set the variable ISO_PATH (self-hosted runner) or the secret ISO_URL plus the variable ISO_SHA256 to build and verify an image (docs/CI.md).'
           }
 
-      - name: Restore ISO cache
-        if: steps.gate.outputs.source == 'url'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\iso
-          key: iso-${{ vars.ISO_SHA256 }}
-
-      - name: Locate ISO (local path or download) and verify
+      - name: Locate ISO (local path or image host) and verify
         id: iso
         if: steps.gate.outputs.enabled == 'true'
         run: |
@@ -145,23 +155,12 @@ jobs:
             if (-not (Test-Path -LiteralPath $iso -PathType Leaf)) { throw "ISO_PATH not found on this runner: $iso" }
           }
           else {
-            $dir = Join-Path $env:RUNNER_TEMP 'iso'
-            [void](New-Item -ItemType Directory -Path $dir -Force)
-            $iso = Join-Path $dir 'windows.iso'
-            if (-not (Test-Path $iso)) {
-              # The server may close the connection mid-transfer (curl exit 18): resume instead of starting over.
-              # SHA256 is verified below, so a bad resume cannot slip through.
-              for ($i = 1; $i -le 10; $i++) {
-                & curl.exe --location --fail --silent --show-error --continue-at - --retry 3 --retry-delay 5 --retry-all-errors --output $iso $env:ISO_URL
-                if ($LASTEXITCODE -eq 0) { break }
-                $code = $LASTEXITCODE
-                $have = if (Test-Path $iso) { [math]::Round((Get-Item $iso).Length / 1MB) } else { 0 }
-                Write-Host "download attempt $i failed (curl exit $code), $have MB so far"
-                if ($code -eq 33 -and (Test-Path $iso)) { Remove-Item $iso -Force }   # server cannot resume: start over
-                Start-Sleep -Seconds 10
-              }
-              if ($LASTEXITCODE -ne 0) { throw 'ISO download failed after 10 attempts (check the secret ISO_URL / expiry of the SAS link)' }
-            }
+            # Private Cloudflare R2 image host (docs/CLOUDFLARE.md): resumable, bearer token, SHA256 pinned by ISO_SHA256.
+            # No actions/cache: R2 has no egress fee and the 10 GB repo cache is better left to other things.
+            $fetch = @{ Url = $env:ISO_URL.Trim(); Sha256 = $env:ISO_SHA256.Trim(); OutputDir = (Join-Path $env:RUNNER_TEMP 'iso') }
+            if (-not [string]::IsNullOrWhiteSpace($env:ISO_TOKEN)) { $fetch.Token = (ConvertTo-SecureString $env:ISO_TOKEN.Trim() -AsPlainText -Force) }
+            $iso = @(& .\Get-FwFlashIso.ps1 @fetch) | Where-Object { $_ -is [string] } | Select-Object -Last 1
+            if (-not $iso) { throw 'Get-FwFlashIso.ps1 returned no path' }
           }
           $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $iso).Hash
           if (-not [string]::IsNullOrWhiteSpace($env:ISO_SHA256)) {
@@ -285,7 +284,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') && !failure() && !cancelled()
-    needs: [unit, image, firmware]
+    needs: [unit, worker, image, firmware]
     runs-on: ubuntu-latest
     permissions:
       contents: write

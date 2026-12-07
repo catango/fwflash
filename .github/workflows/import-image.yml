@@ -1,0 +1,215 @@
+# Import a Windows ISO into the private Cloudflare R2 bucket (docs/CLOUDFLARE.md).
+#
+# Streams the ISO from a source URL you provide (Microsoft has no stable download URL: use a one-time link from
+# the Microsoft download page, VLSC / Visual Studio subscriptions, or your own storage), checks its SHA256
+# against the value you give, opens it to prove it is a Windows install ISO containing the wanted edition,
+# uploads it to R2 and writes <key>.json (sha256, size, edition, run). The builder and CI then pull it from your
+# custom domain with Get-FwFlashIso.ps1.
+#
+# Secrets (repository or, better, the "image-import" environment so a reviewer must approve each run):
+#   CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY   R2 API token scoped to the one bucket (Object Read & Write)
+#   IMPORT_SOURCE_URL                                        optional: the source URL (kept out of the run's inputs)
+# Variables: R2_BUCKET (default fwflash-images)
+#            CF_IMAGE_HOSTNAME + secret IMAGE_TOKEN: optional, to prove the Worker serves the new object
+
+name: import-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: 'Source URL of the ISO (leave empty to use the secret IMPORT_SOURCE_URL; inputs are visible in the run)'
+        required: false
+        default: ''
+      sha256:
+        description: 'SHA256 of the ISO (64 hex digits) - from the Microsoft download page'
+        required: true
+      edition:
+        description: 'Edition that must be inside the image'
+        required: true
+        default: 'Windows 11 Pro'
+      object_key:
+        description: 'Object name in the bucket (the URL path)'
+        required: true
+        default: 'windows.iso'
+      replace_existing:
+        description: 'Delete other objects first when the free 10 GB would be exceeded (the image is unavailable until the upload ends)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: import-image
+  cancel-in-progress: false
+
+env:
+  R2_QUOTA_BYTES: '10000000000'      # R2 free tier: 10 GB-month of storage
+  AWS_DEFAULT_REGION: auto
+  # R2 does not support the default CRC checksums of recent AWS CLI versions
+  AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+  AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    environment: image-import
+    steps:
+      - name: Validate inputs and secrets
+        env:
+          IN_URL: ${{ inputs.source_url }}
+          IN_SHA: ${{ inputs.sha256 }}
+          IN_KEY: ${{ inputs.object_key }}
+          SEC_URL: ${{ secrets.IMPORT_SOURCE_URL }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_KEY: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          src="${IN_URL:-$SEC_URL}"
+          [ -n "$src" ] || { echo "::error::No source: give source_url or set the secret IMPORT_SOURCE_URL"; exit 1; }
+          echo "::add-mask::$src"
+          case "$src" in https://*) ;; *) echo "::error::The source URL must be https"; exit 1;; esac
+          [[ "$IN_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::sha256 must be 64 hex digits"; exit 1; }
+          [[ "$IN_KEY" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::object_key must match [A-Za-z0-9._-], max 128, no slash"; exit 1; }
+          for v in CF_ACCOUNT_ID R2_KEY R2_SECRET; do [ -n "${!v}" ] || { echo "::error::Secret for $v is not set"; exit 1; }; done
+          {
+            echo "SRC_URL=$src"
+            echo "WANT_SHA=$(echo "$IN_SHA" | tr 'A-F' 'a-f')"
+            echo "R2_ENDPOINT=https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            echo "R2_BUCKET_NAME=${{ vars.R2_BUCKET || 'fwflash-images' }}"
+            echo "AWS_ACCESS_KEY_ID=$R2_KEY"
+            echo "AWS_SECRET_ACCESS_KEY=$R2_SECRET"
+          } >> "$GITHUB_ENV"
+
+      - name: Download the ISO
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/import"
+          f="$RUNNER_TEMP/import/image.iso"
+          for i in $(seq 1 10); do
+            # --continue-at - resumes; -f fails on HTTP errors; the URL is masked in the log
+            if curl --location --fail --silent --show-error --continue-at - --retry 3 --retry-delay 5 \
+                    --retry-all-errors --output "$f" "$SRC_URL"; then break; fi
+            echo "download attempt $i failed ($(stat -c %s "$f" 2>/dev/null || echo 0) bytes so far)"
+            [ "$i" -lt 10 ] || { echo "::error::Download failed after 10 attempts"; exit 1; }
+            sleep 10
+          done
+          echo "ISO_FILE=$f" >> "$GITHUB_ENV"
+          echo "ISO_SIZE=$(stat -c %s "$f")" >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP" | tail -1
+
+      - name: Verify SHA256
+        run: |
+          set -euo pipefail
+          got="$(sha256sum "$ISO_FILE" | cut -d' ' -f1)"
+          [ "$got" = "$WANT_SHA" ] || { echo "::error::SHA256 mismatch: got $got, expected $WANT_SHA"; exit 1; }
+          echo "sha256 ok: $got ($ISO_SIZE bytes)"
+
+      - name: Prove it is a Windows install ISO with the wanted edition
+        env:
+          WANT_EDITION: ${{ inputs.edition }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq wimtools >/dev/null
+          m="$RUNNER_TEMP/mnt"; sudo mkdir -p "$m"; sudo mount -o loop,ro "$ISO_FILE" "$m"
+          trap 'sudo umount "$m" || true' EXIT
+          img=""
+          for n in install.wim install.esd; do [ -f "$m/sources/$n" ] && img="$m/sources/$n" && break; done
+          [ -n "$img" ] || { echo "::error::No sources/install.wim or install.esd: not a Windows install ISO (split install.swm is not supported)"; exit 1; }
+          wimlib-imagex info "$img" | grep -E '^(Index|Name|Architecture|Version)' || true
+          wimlib-imagex info "$img" | sed -n 's/^Name:[[:space:]]*//p' | tr -d '\r' | grep -Fxq "$WANT_EDITION" \
+            || { echo "::error::Edition '$WANT_EDITION' not found in $(basename "$img")"; exit 1; }
+          wimlib-imagex info "$img" | grep -Eq '^Architecture:[[:space:]]+x86_64' \
+            || { echo "::error::The image is not x86_64"; exit 1; }
+          echo "edition ok: $WANT_EDITION"
+
+      - name: Check the free R2 quota
+        env:
+          KEY: ${{ inputs.object_key }}
+          REPLACE: ${{ inputs.replace_existing }}
+        run: |
+          set -euo pipefail
+          # bytes held by every object except the one we are about to overwrite (and its manifest)
+          others=$(aws s3api list-objects-v2 --endpoint-url "$R2_ENDPOINT" --bucket "$R2_BUCKET_NAME" \
+                     --query "sum(Contents[?Key!='$KEY' && Key!='$KEY.json'].Size)" --output text 2>/dev/null || echo 0)
+          [ "$others" = "None" ] && others=0
+          need=$(( others + ISO_SIZE ))
+          # the old copy of $KEY is replaced only when the new upload completes, so both exist briefly
+          old=$(aws s3api head-object --endpoint-url "$R2_ENDPOINT" --bucket "$R2_BUCKET_NAME" --key "$KEY" --query ContentLength --output text 2>/dev/null || echo 0)
+          peak=$(( need + old ))
+          echo "other objects: $others B, new: $ISO_SIZE B, old copy of $KEY: $old B -> peak $peak B of $R2_QUOTA_BYTES"
+          if [ "$peak" -gt "$R2_QUOTA_BYTES" ]; then
+            if [ "$REPLACE" = "true" ]; then
+              echo "::warning::Over the free 10 GB at peak: deleting the existing $KEY (and manifest) first; the image is unavailable until the upload finishes."
+              aws s3 rm --endpoint-url "$R2_ENDPOINT" "s3://$R2_BUCKET_NAME/$KEY" || true
+              aws s3 rm --endpoint-url "$R2_ENDPOINT" "s3://$R2_BUCKET_NAME/$KEY.json" || true
+              [ "$need" -le "$R2_QUOTA_BYTES" ] || { echo "::error::Even alone the image would exceed the free quota (other objects: $others B)"; exit 1; }
+            else
+              echo "::error::Would exceed the free 10 GB at peak. Re-run with replace_existing=true (brief outage) or delete other objects."
+              exit 1
+            fi
+          fi
+
+      - name: Upload to R2
+        env:
+          KEY: ${{ inputs.object_key }}
+        run: |
+          set -euo pipefail
+          aws configure set default.s3.multipart_chunksize 64MB
+          aws configure set default.s3.multipart_threshold 64MB
+          aws configure set default.s3.max_concurrent_requests 8
+          aws s3 cp "$ISO_FILE" "s3://$R2_BUCKET_NAME/$KEY" --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/octet-stream --only-show-errors
+          size=$(aws s3api head-object --endpoint-url "$R2_ENDPOINT" --bucket "$R2_BUCKET_NAME" --key "$KEY" --query ContentLength --output text)
+          [ "$size" = "$ISO_SIZE" ] || { echo "::error::Uploaded object has $size bytes, expected $ISO_SIZE"; exit 1; }
+          echo "uploaded $KEY ($size bytes)"
+
+      - name: Write the manifest
+        env:
+          KEY: ${{ inputs.object_key }}
+          EDITION: ${{ inputs.edition }}
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "$WANT_SHA" --argjson size "$ISO_SIZE" --arg key "$KEY" --arg ed "$EDITION" \
+                --arg run "$GITHUB_RUN_ID" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                '{name:$key, sha256:$sha, size:$size, edition:$ed, importedAt:$at, run:$run}' > "$RUNNER_TEMP/manifest.json"
+          cat "$RUNNER_TEMP/manifest.json"
+          aws s3 cp "$RUNNER_TEMP/manifest.json" "s3://$R2_BUCKET_NAME/$KEY.json" --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json --only-show-errors
+
+      - name: Verify through the Worker (optional)
+        env:
+          KEY: ${{ inputs.object_key }}
+          HOST: ${{ vars.CF_IMAGE_HOSTNAME }}
+          TOKEN: ${{ secrets.IMAGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOST" ] || [ -z "$TOKEN" ]; then echo "CF_IMAGE_HOSTNAME / IMAGE_TOKEN not set: skipping the Worker check"; exit 0; fi
+          echo "::add-mask::$TOKEN"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Range: bytes=0-0' "https://$HOST/$KEY")
+          [ "$code" = "206" ] || { echo "::error::Worker answered HTTP $code for a ranged GET (expected 206)"; exit 1; }
+          noauth=$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST/$KEY")
+          [ "$noauth" = "401" ] || { echo "::error::Worker answered HTTP $noauth without a token (expected 401)"; exit 1; }
+          got=$(curl -s -H "Authorization: Bearer $TOKEN" "https://$HOST/$KEY.json" | jq -r .sha256)
+          [ "$got" = "$WANT_SHA" ] || { echo "::error::Manifest served by the Worker has sha256 $got"; exit 1; }
+          echo "Worker serves the new image (206 with token, 401 without, manifest matches)"
+
+      - name: Summary
+        if: success()
+        env:
+          KEY: ${{ inputs.object_key }}
+          EDITION: ${{ inputs.edition }}
+        run: |
+          {
+            echo "### Image imported"
+            echo "| | |"; echo "|---|---|"
+            echo "| object | \`$KEY\` |"
+            echo "| edition | $EDITION |"
+            echo "| size | $(( ISO_SIZE / 1000000 )) MB |"
+            echo "| sha256 | \`$WANT_SHA\` |"
+            echo
+            echo "Pin it in CI: variable \`ISO_SHA256\` = \`$WANT_SHA\`."
+          } >> "$GITHUB_STEP_SUMMARY"

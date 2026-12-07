@@ -17,8 +17,13 @@ Describe 'New-FwFlashStick.ps1 parameter declaration' {
         $script:Cmd.Parameters.Keys | Should -Contain 'WhatIf'
         $script:Cmd.Parameters.Keys | Should -Contain 'Confirm'
     }
-    It 'requires IsoPath' {
-        $script:Cmd.Parameters['IsoPath'].Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory | Should -Contain $true
+    It 'takes the ISO from -IsoPath or -IsoUrl (neither is mandatory on its own; the script requires one at run time)' {
+        $script:Cmd.Parameters.Keys | Should -Contain 'IsoUrl'
+        $script:Cmd.Parameters['IsoToken'].ParameterType.Name | Should -Be 'SecureString'
+        $script:Cmd.Parameters['IsoPath'].Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory | Should -Not -Contain $true
+    }
+    It 'validates -IsoSha256 as 64 hex digits' {
+        { & $script:Script -IsoUrl https://h.example/windows.iso -IsoSha256 xyz -TargetDiskNumber 1 -WhatIf } | Should -Throw
     }
     It 'keeps target parameters in their own sets' {
         $script:Cmd.Parameters['TargetDiskNumber'].ParameterSets.Keys | Should -Be @('Disk')
