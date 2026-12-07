@@ -119,11 +119,15 @@ jobs:
           img=""
           for n in install.wim install.esd; do [ -f "$m/sources/$n" ] && img="$m/sources/$n" && break; done
           [ -n "$img" ] || { echo "::error::No sources/install.wim or install.esd: not a Windows install ISO (split install.swm is not supported)"; exit 1; }
-          wimlib-imagex info "$img" | grep -E '^(Index|Name|Architecture|Version)' || true
-          wimlib-imagex info "$img" | sed -n 's/^Name:[[:space:]]*//p' | tr -d '\r' | grep -Fxq "$WANT_EDITION" \
+          # capture first and match with here-strings: "cmd | grep -q" closes the pipe at the first match, the writer
+          # gets SIGPIPE and "set -o pipefail" then fails the step although the match succeeded
+          info="$(wimlib-imagex info "$img" | tr -d '\r')"
+          grep -E '^(Index|Name|Architecture|Version)' <<<"$info" || true
+          names="$(sed -n 's/^Name:[[:space:]]*//p' <<<"$info")"
+          grep -Fxq "$WANT_EDITION" <<<"$names" \
             || { echo "::error::Edition '$WANT_EDITION' not found in $(basename "$img")"; exit 1; }
-          wimlib-imagex info "$img" | grep -Eq '^Architecture:[[:space:]]+x86_64' \
-            || { echo "::error::The image is not x86_64"; exit 1; }
+          arches="$(sed -n 's/^Architecture:[[:space:]]*//p' <<<"$info" | sort -u)"
+          [ "$arches" = "x86_64" ] || { echo "::error::Expected only x86_64 images, found: $arches"; exit 1; }
           echo "edition ok: $WANT_EDITION"
 
       - name: Check the free R2 quota
