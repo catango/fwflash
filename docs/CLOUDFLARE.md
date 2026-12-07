@@ -37,8 +37,29 @@ whenever a stick or a CI image is built. Nothing else needs the ISO on disk befo
    free tier; you are not charged below the free limits).
 3. **R2 API token for imports:** *R2 → Manage API tokens → Create*: permission *Object Read & Write*, scoped to the
    bucket `fwflash-images`. Note the Access Key ID and Secret Access Key.
-4. **Cloudflare API token for deploying the Worker:** *My Profile → API Tokens → Create → "Edit Cloudflare Workers"
-   template*, plus *Zone → DNS: Edit* for the zone (the custom domain creates a DNS record).
+4. **Cloudflare API token for deploying the Worker** (what `wrangler` uses in the `deploy-worker` workflow). The dashboard
+   changes its layout from time to time; the names below match the *Create token* page as of December 2026 (screenshot).
+   * Open *Account settings → Account API tokens* (an account-owned token keeps working if your user changes; *My Profile →
+     API credentials → API tokens* also works but ties the token to your login) and choose *Create token*.
+   * In the *Policies* list pick the row **Edit Cloudflare Workers** (it fills in ~13 permissions) and check that it contains
+     an account-level **Workers Scripts** permission (Write/Edit) and **Zone → Workers Routes → Write**; add what is missing.
+     The extra permissions are not needed and can be removed once a deploy works.
+   * Resources: your account only, and **Specific zone** = the domain that carries the image hostname (not all zones).
+   * Name it (e.g. `fwflash-deploy-worker`), set an **expiration** (90 days or 1 year, not "No expiration"), create it and
+     copy the value now: it is shown once.
+   * **No `Zone → DNS: Edit` is needed.** A Workers *custom domain* makes Cloudflare create the DNS record and certificate
+     itself; the token needs **Workers Routes: Write** on the zone to attach it (Cloudflare docs: [Custom Domains][cd],
+     [Workers roles and permissions][wp]). DNS Write is only for managing DNS records yourself.
+   * **First deploy:** creating a Worker that does not exist yet can need the highest Workers permission (Cloudflare calls it
+     Admin; Editor cannot create Workers). If the first run fails with an authentication/permission error, the message names
+     the missing permission. Later deploys work with the lower one as long as they do not change the custom-domain connection.
+   * If the deploy complains about the R2 binding, also add **Account → Workers R2 Storage: Edit** (not confirmed to be required).
+   * The hostname **must not already have a DNS record** (A/AAAA/CNAME): a custom domain cannot be created over one, delete it first.
+   * Test the token: `curl -H "Authorization: Bearer $TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify`
+     (for an account-owned token use `/accounts/<account id>/tokens/verify`).
+
+   [cd]: https://developers.cloudflare.com/workers/configuration/routing/custom-domains/
+   [wp]: https://developers.cloudflare.com/workers/authorization/workers/
 5. **Choose the image token** (what builders and CI present): 32+ random characters from `A-Z a-z 0-9 . _ ~ + / = -`, e.g.
 
    ```powershell

@@ -1,6 +1,6 @@
 # Deploys the token-gated image Worker (cloudflare/worker) to your Cloudflare account. Manual only.
 #
-# Secrets:   CLOUDFLARE_API_TOKEN (Workers Scripts: Edit; Zone: Workers Routes/DNS: Edit for the zone),
+# Secrets:   CLOUDFLARE_API_TOKEN (account: Workers Scripts Write; zone: Workers Routes Write; see docs/CLOUDFLARE.md),
 #            CLOUDFLARE_ACCOUNT_ID, IMAGE_TOKEN (the bearer token builders and CI present; >= 16 chars).
 #            To rotate: wrangler secret put IMAGE_TOKEN_NEXT, switch clients, then update IMAGE_TOKEN and delete _NEXT.
 # Variables: CF_IMAGE_HOSTNAME, e.g. images.example.com (a hostname in a zone of this Cloudflare account)
