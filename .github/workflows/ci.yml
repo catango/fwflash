@@ -67,6 +67,7 @@ jobs:
           - { id: pwsh-windows, os: windows-latest, shell: pwsh }
           - { id: pwsh-linux,   os: ubuntu-latest,  shell: pwsh }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20       # a hung test must fail the job, not block it for hours
     defaults:
       run:
         shell: ${{ matrix.shell }}

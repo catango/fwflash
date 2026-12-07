@@ -108,19 +108,20 @@ function Start-TestImageServer {
                 $req = $ctx.Request; $res = $ctx.Response
                 try {
                     $state.Requests++
+                    $res.KeepAlive = $false      # no lingering connections: HttpListener.Stop() on Windows waits for them
                     $path = $req.Url.AbsolutePath
-                    if ($token -and $req.Headers['Authorization'] -ne "Bearer $token") { $res.StatusCode = 401; $res.Close(); continue }
+                    if ($token -and $req.Headers['Authorization'] -ne "Bearer $token") { $res.StatusCode = 401; $res.ContentLength64 = 0; $res.Close(); continue }
                     if ($path -eq "/$name.json" -and $manifest) {
                         $b = [System.Text.Encoding]::UTF8.GetBytes($manifest)
                         $res.ContentType = 'application/json'; $res.ContentLength64 = $b.Length
                         $res.OutputStream.Write($b, 0, $b.Length); $res.Close(); continue
                     }
-                    if ($path -ne "/$name") { $res.StatusCode = 404; $res.Close(); continue }
+                    if ($path -ne "/$name") { $res.StatusCode = 404; $res.ContentLength64 = 0; $res.Close(); continue }
                     $start = 0L
                     $rh = $req.Headers['Range']
                     if ($rh) { [void]$state.RangeHeaders.Add($rh) }
                     if ($rh -and -not $ignoreRange -and $rh -match '^bytes=(\d+)-$') { $start = [long]$Matches[1] }
-                    if ($start -ge $bytes.Length) { $res.StatusCode = 416; $res.Close(); continue }
+                    if ($start -ge $bytes.Length) { $res.StatusCode = 416; $res.ContentLength64 = 0; $res.Close(); continue }
                     $count = $bytes.Length - $start
                     if ($start -gt 0) {
                         $res.StatusCode = 206
@@ -152,6 +153,11 @@ function Start-TestImageServer {
 function Stop-TestImageServer {
     param($Server)
     if (-not $Server) { return }
-    try { $Server.State.Listener.Stop(); $Server.State.Listener.Close() } catch { }
-    try { $Server.PowerShell.Stop(); $Server.PowerShell.Dispose() } catch { }
+    # Abort() drops pending requests at once (Stop() waits for them and hung the pwsh-on-Windows CI job for hours);
+    # BeginStop() with a timeout so a stuck server thread can never block the test run.
+    try { $Server.State.Listener.Abort() } catch { }
+    try {
+        $stop = $Server.PowerShell.BeginStop($null, $null)
+        [void]$stop.AsyncWaitHandle.WaitOne(5000)
+    } catch { }
 }
