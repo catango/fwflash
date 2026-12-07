@@ -179,6 +179,24 @@ Describe 'Get-FwFlashIso.ps1 against a local image server' {
         Test-Path $script:Out | Should -BeFalse
     }
 
+    It 'downloads from a signed-style URL: pinned hash, manifest refused with 403 (regression: CI ISO_URL)' {
+        $script:Srv = Start-TestImageServer -FilePath $script:Src -ManifestStatus 403
+        $p = & $script:Fetcher -Url $script:Srv.Url -Sha256 $script:Hash -OutputDir $script:Out -MinSizeBytes 1KB 6>$null
+        Get-Sha256Hex -Path $p | Should -Be $script:Hash
+    }
+
+    It 'finds the size with a ranged GET when the server rejects HEAD' {
+        $script:Srv = Start-TestImageServer -FilePath $script:Src -RejectHead
+        $p = & $script:Fetcher -Url $script:Srv.Url -Sha256 $script:Hash -OutputDir $script:Out -MinSizeBytes 1KB 6>$null
+        Get-Sha256Hex -Path $p | Should -Be $script:Hash
+    }
+
+    It 'still reports a wrong token when there is no manifest' {
+        $script:Srv = Start-TestImageServer -FilePath $script:Src -Token $script:Tok
+        $bad = ConvertTo-SecureString 'wrong-token-0123456789abcdef' -AsPlainText -Force
+        { & $script:Fetcher -Url $script:Srv.Url -Token $bad -Sha256 $script:Hash -OutputDir $script:Out -MinSizeBytes 1KB 6>$null } | Should -Throw '*Access denied*'
+    }
+
     It 'reports a missing object' {
         $script:Srv = Start-TestImageServer -FilePath $script:Src -Token $script:Tok -Name 'other.iso'
         $u = $script:Srv.Url -replace 'other\.iso$', 'windows.iso'

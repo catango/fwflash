@@ -85,12 +85,14 @@ function Start-TestImageServer {
         [string]$Token,
         [string]$ManifestJson,
         [long]$DropFirstAfter = 0,
-        [switch]$IgnoreRange
+        [switch]$IgnoreRange,
+        [int]$ManifestStatus = 0,
+        [switch]$RejectHead
     )
     $state = [hashtable]::Synchronized(@{ Ready = $false; Error = $null; Requests = 0; RangeHeaders = (New-Object System.Collections.ArrayList) })
     $ps = [powershell]::Create()
     $null = $ps.AddScript({
-        param($file, $name, $token, $manifest, $drop, $ignoreRange, $state)
+        param($file, $name, $token, $manifest, $drop, $ignoreRange, $manifestStatus, $rejectHead, $state)
         $listener = $null
         try {
             for ($try = 0; $try -lt 20 -and -not $listener; $try++) {
@@ -111,6 +113,8 @@ function Start-TestImageServer {
                     $res.KeepAlive = $false      # no lingering connections: HttpListener.Stop() on Windows waits for them
                     $path = $req.Url.AbsolutePath
                     if ($token -and $req.Headers['Authorization'] -ne "Bearer $token") { $res.StatusCode = 401; $res.ContentLength64 = 0; $res.Close(); continue }
+                    if ($path -eq "/$name.json" -and $manifestStatus) { $res.StatusCode = $manifestStatus; $res.ContentLength64 = 0; $res.Close(); continue }
+                    if ($path -eq "/$name" -and $rejectHead -and $req.HttpMethod -eq 'HEAD') { $res.StatusCode = 403; $res.ContentLength64 = 0; $res.Close(); continue }
                     if ($path -eq "/$name.json" -and $manifest) {
                         $b = [System.Text.Encoding]::UTF8.GetBytes($manifest)
                         $res.ContentType = 'application/json'; $res.ContentLength64 = $b.Length
@@ -120,12 +124,13 @@ function Start-TestImageServer {
                     $start = 0L
                     $rh = $req.Headers['Range']
                     if ($rh) { [void]$state.RangeHeaders.Add($rh) }
-                    if ($rh -and -not $ignoreRange -and $rh -match '^bytes=(\d+)-$') { $start = [long]$Matches[1] }
+                    $end = $bytes.Length - 1; $ranged = $false
+                    if ($rh -and -not $ignoreRange -and $rh -match '^bytes=(\d+)-(\d*)$') { $start = [long]$Matches[1]; $ranged = $true; if ($Matches[2]) { $end = [math]::Min([long]$Matches[2], $bytes.Length - 1) } }
                     if ($start -ge $bytes.Length) { $res.StatusCode = 416; $res.ContentLength64 = 0; $res.Close(); continue }
-                    $count = $bytes.Length - $start
-                    if ($start -gt 0) {
+                    $count = $end - $start + 1
+                    if ($ranged) {
                         $res.StatusCode = 206
-                        $res.AddHeader('Content-Range', "bytes $start-$($bytes.Length - 1)/$($bytes.Length)")
+                        $res.AddHeader('Content-Range', "bytes $start-$end/$($bytes.Length)")
                     }
                     $res.ContentLength64 = $count
                     if ($req.HttpMethod -eq 'HEAD') { $res.Close(); continue }
@@ -142,7 +147,7 @@ function Start-TestImageServer {
             }
         }
         catch { if (-not $state.Ready) { $state.Error = $_.Exception.Message } }
-    }).AddArgument($FilePath).AddArgument($Name).AddArgument($Token).AddArgument($ManifestJson).AddArgument($DropFirstAfter).AddArgument([bool]$IgnoreRange).AddArgument($state)
+    }).AddArgument($FilePath).AddArgument($Name).AddArgument($Token).AddArgument($ManifestJson).AddArgument($DropFirstAfter).AddArgument([bool]$IgnoreRange).AddArgument($ManifestStatus).AddArgument([bool]$RejectHead).AddArgument($state)
     $handle = $ps.BeginInvoke()
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while (-not $state.Ready -and -not $state.Error -and $sw.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 50 }

@@ -13,6 +13,8 @@
       * a file that already exists in -OutputDir with the right hash is reused (no download);
       * a download whose hash does not match is deleted and the script stops.
 
+    The manifest is optional: with -Sha256 a plain or signed URL (SAS link, one-time vendor link) works as well; a manifest
+    the server refuses (403/404) is ignored, and the size comes from HEAD or, if that is refused, a one-byte ranged GET.
     The query string of the URL (it may carry a signature) is never printed. http:// is accepted for loopback
     only (tests); credentials in the URL (user:password@host) are refused.
 
@@ -204,20 +206,40 @@ function Test-ImageResponse {
 }
 
 function Get-ImageManifest {
-    <# Fetches <Url>.json. Returns $null when the server has none. #>
+    <# Fetches <Url>.json. Returns $null when the server has none or refuses it (404, 401/403, other errors): a plain or
+       signed URL (SAS link, one-time vendor link) has no manifest, and appending ".json" breaks its signature (403).
+       A wrong token is still caught by the download itself. A manifest that exists but is malformed is an error. #>
     param([Parameter(Mandatory = $true)]$Client, [Parameter(Mandatory = $true)][uri]$Uri, [string]$TokenPlain, [long]$MinBytes = 1GB)
     $mUri = Get-ManifestUri $Uri
     $req = New-ImageRequest -Uri $mUri -TokenPlain $TokenPlain
     $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
-    try {
-        Test-ImageResponse -Response $resp -Uri $mUri -ErrorAction Stop
+    # 401 to a request that carried a token means the token is wrong (the Worker answers 401); stop here with a clear message
+    if ($TokenPlain -and [int]$resp.StatusCode -eq 401) { Test-ImageResponse -Response $resp -Uri $mUri }
+    if (-not $resp.IsSuccessStatusCode) {
+        Write-Host "No manifest at $(Get-SafeUrl $mUri) (HTTP $([int]$resp.StatusCode))."
+        return $null
     }
-    catch {
-        if ([int]$resp.StatusCode -eq 404) { return $null }
-        throw
-    }
-    if (-not $resp.IsSuccessStatusCode) { throw "Manifest request to $(Get-SafeUrl $mUri) failed: HTTP $([int]$resp.StatusCode)." }
     return (ConvertFrom-ImageManifest -Text $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() -MinBytes $MinBytes)
+}
+
+function Get-ImageSize {
+    <# Size of the image: HEAD first; servers that refuse HEAD (some signed-link CDNs) get a one-byte ranged GET, whose
+       Content-Range carries the total. #>
+    param([Parameter(Mandatory = $true)]$Client, [Parameter(Mandatory = $true)][uri]$Uri, [string]$TokenPlain)
+    $head = $Client.SendAsync((New-ImageRequest -Uri $Uri -Method 'HEAD' -TokenPlain $TokenPlain)).GetAwaiter().GetResult()
+    if ($head.IsSuccessStatusCode -and $null -ne $head.Content.Headers.ContentLength) { return [long]$head.Content.Headers.ContentLength }
+
+    $req = New-ImageRequest -Uri $Uri -TokenPlain $TokenPlain
+    [void]$req.Headers.TryAddWithoutValidation('Range', 'bytes=0-0')
+    $resp = $Client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    try {
+        Test-ImageResponse -Response $resp -Uri $Uri
+        $cr = $resp.Content.Headers.ContentRange
+        if ([int]$resp.StatusCode -eq 206 -and $null -ne $cr -and $cr.HasLength) { return [long]$cr.Length }
+        if ($resp.IsSuccessStatusCode -and $null -ne $resp.Content.Headers.ContentLength -and [int]$resp.StatusCode -eq 200) { return [long]$resp.Content.Headers.ContentLength }
+        throw "Cannot determine the image size from $(Get-SafeUrl $Uri) (HEAD: HTTP $([int]$head.StatusCode), ranged GET: HTTP $([int]$resp.StatusCode)). Is the link expired?"
+    }
+    finally { $resp.Dispose() }
 }
 
 function Save-ImageFile {
@@ -326,10 +348,7 @@ try {
     if ($manifest) { $size = $manifest.Size }
     else {
         # no manifest: ask the server for the size
-        $head = $client.SendAsync((New-ImageRequest -Uri $uri -Method 'HEAD' -TokenPlain $tokenPlain)).GetAwaiter().GetResult()
-        Test-ImageResponse -Response $head -Uri $uri
-        if (-not $head.IsSuccessStatusCode -or $null -eq $head.Content.Headers.ContentLength) { throw "Cannot determine the image size from $(Get-SafeUrl $uri) (HTTP $([int]$head.StatusCode))." }
-        $size = [long]$head.Content.Headers.ContentLength
+        $size = Get-ImageSize -Client $client -Uri $uri -TokenPlain $tokenPlain
     }
     if ($size -lt $MinSizeBytes) { throw "The image is only $size bytes: this is not a Windows ISO (wrong URL?)." }
 
