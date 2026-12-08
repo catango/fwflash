@@ -20,9 +20,12 @@ whenever a stick or a CI image is built. Nothing else needs the ISO on disk befo
 
 ## Free-tier limits that shape the design
 
-* **R2: 10 GB storage, no egress charge.** A Windows 11 ISO is ~5–6 GB, so **one image fits, two do not.** The import
-  workflow computes the peak (other objects + new image + the old copy it replaces) and stops if it would exceed
-  10 GB; `replace_existing=true` deletes the old object first (the image is then unavailable until the upload ends).
+* **R2: 10 GB storage, no egress charge.** The multi-edition Windows 11 ISO used here is **9.05 GB (8.43 GiB)**, so
+  **one image fits with ~0.95 GB to spare, two never do.** The import workflow computes the peak (other objects + new
+  image + the old copy it replaces, against 10 000 000 000 bytes) and stops if it would exceed that;
+  `replace_existing=true` deletes the old object first (the image is then unavailable until the upload ends). Re-importing
+  a *different* ISO under the same name therefore needs `replace_existing=true` as well, because old and new copies would
+  briefly coexist.
 * **R2 requests:** the free tier allows 1 M writes and 10 M reads per month; an import is ~100 multipart parts.
 * **Workers (free): 100 000 requests/day, 10 ms CPU per request.** Streaming the body from R2 costs no CPU time.
 * Workers has a request-*body* limit on the free plan, which is why uploads go **directly to R2's S3 API** (multipart),
@@ -60,11 +63,17 @@ whenever a stick or a CI image is built. Nothing else needs the ISO on disk befo
 
    [cd]: https://developers.cloudflare.com/workers/configuration/routing/custom-domains/
    [wp]: https://developers.cloudflare.com/workers/authorization/workers/
-5. **Choose the image token** (what builders and CI present): 32+ random characters from `A-Z a-z 0-9 . _ ~ + / = -`, e.g.
+5. **Choose the image token.** You make this one up yourself; it is **not** issued by Cloudflare. It is the password the Worker
+   checks and that builders and CI present: 32+ random characters from `A-Z a-z 0-9 . _ ~ + / = -`, e.g.
 
    ```powershell
    -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 40 | ForEach-Object { [char]$_ })
    ```
+
+   Keep it in a password manager: GitHub never shows a secret again. The **same value** is used in three places: the secret
+   `IMAGE_TOKEN` (installed on the Worker by *deploy-worker*, also used by *import-image*'s final check), the secret
+   `ISO_TOKEN` (what CI sends; GitHub cannot copy a secret to a second name, so you paste it again) and `-IsoToken` /
+   `FWFLASH_IMAGE_TOKEN` on your build PC.
 6. **GitHub repository settings** (*Settings → Secrets and variables → Actions*; for the two workflows that touch Cloudflare
    a GitHub *environment* named `image-import` with required reviewers is recommended – the workflows already use it):
 
@@ -74,6 +83,8 @@ whenever a stick or a CI image is built. Nothing else needs the ISO on disk befo
    | secret | `IMAGE_TOKEN` | step 5 |
    | secret | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | step 3 (the import workflow builds the R2 endpoint from `CLOUDFLARE_ACCOUNT_ID`) |
    | secret | `IMPORT_SOURCE_URL` | optional, see *Importing an image* |
+   | secret | `ISO_URL`, `ISO_TOKEN` | for CI's `image` job: `https://images.example.com/windows.iso` and the same value as `IMAGE_TOKEN` |
+   | variable | `ISO_SHA256` | the ISO's SHA256 (printed by the import run); CI pins it |
    | variable | `CF_IMAGE_HOSTNAME` | `images.example.com` |
    | variable | `R2_BUCKET` | only if not `fwflash-images` |
 
@@ -83,6 +94,31 @@ whenever a stick or a CI image is built. Nothing else needs the ISO on disk befo
    curl -i https://images.example.com/windows.iso                      # 401 Unauthorized
    curl -I -H "Authorization: Bearer $IMAGE_TOKEN" https://images.example.com/windows.iso   # 404 until imported
    ```
+
+8. **Let GitHub runners through Cloudflare's bot protection.** This step is easy to miss and breaks CI silently.
+   * **Symptom:** the Worker check at the end of *import-image* (and later CI's download) fails with `HTTP 403` and the
+     response header `cf-mitigated: challenge` (body: "Just a moment..."). The Worker itself never answers 403, so the request
+     never reached it: Cloudflare in front of it challenged a GitHub runner (a datacenter address, ASN AS8075 Microsoft, user
+     agent `curl`). A request from a normal home connection is not challenged, which is why a quick `curl` from your PC
+     passes while CI fails.
+   * **Find the culprit:** *Security → Events*, filter **Ray ID** equals the `cf-ray` value from the job log (the part
+     before `-LAX`/`-BNA`), or **Host** equals your image hostname. Open the row: **Service** says which feature acted.
+     In our setup it was **two layers one after the other**: first an existing WAF **custom rule** (Managed Challenge);
+     after skipping that, **Bot Fight Mode**.
+   * **Custom rules / Security level / Browser integrity check:** add a custom rule at the **top** of the list with expression
+     `(http.host eq "images.example.com")` and action **Skip** (tick *All remaining custom rules* and whatever the event named).
+     The free plan allows 5 custom rules; if you are at the limit, edit the rule that fires and add
+     `and http.host ne "images.example.com"` instead.
+   * **Bot Fight Mode cannot be skipped on the free plan** (Cloudflare docs: skip/bypass rules do not apply to it; Super Bot
+     Fight Mode on a paid plan can be skipped). Options: turn **Bot Fight Mode off for the zone** (what was done here; it applies
+     to the whole domain, not just this hostname), host the image on a separate domain without it, or run the CI `image` job on
+     a self-hosted runner. The image stays protected by the 160+ bit token; add a rate-limiting rule (Operations) if you like.
+   * **Re-test in seconds** without re-importing 9 GB: *import-image → Run workflow* with `verify_only` ticked (and `sha256`);
+     on failure it prints the response headers (`cf-mitigated`, `cf-ray`) and the first 300 bytes of the body.
+     Docs: [Bot Fight Mode][bfm], [Skip action][skip].
+
+   [bfm]: https://developers.cloudflare.com/bots/get-started/bot-fight-mode/
+   [skip]: https://developers.cloudflare.com/waf/custom-rules/skip/
 
 ## Importing an image
 
@@ -99,11 +135,16 @@ control).
 | `edition` | must exist inside `install.wim`/`install.esd`, default `Windows 11 Pro` |
 | `object_key` | URL path of the image, default `windows.iso` |
 | `replace_existing` | see the 10 GB note above |
+| `verify_only` | skip download and upload and only run the Worker check against what is already in R2 (diagnosing step 8) |
 
 It then: downloads (resumable) → verifies the SHA256 → mounts the ISO and checks `sources\install.wim|esd`, the edition
-and `x86_64` → checks the free quota → multipart upload to R2 → size check → writes `windows.iso.json` → (if
-`CF_IMAGE_HOSTNAME` and `IMAGE_TOKEN` are set) proves the Worker answers 206 with the token, 401 without, and serves the
-new manifest. The run summary prints the hash to pin as `ISO_SHA256`.
+and that the only architecture listed is `x86_64` → checks the free quota → multipart upload to R2 → size check → writes
+`windows.iso.json` → (if `CF_IMAGE_HOSTNAME` and `IMAGE_TOKEN` are set) proves the Worker answers 206 with the token, 401
+without, and serves the new manifest. The run summary prints the hash to pin as `ISO_SHA256`. Measured for the 9.05 GB
+image: download + hash ~2 min, upload ~4 min, whole run ~10 min.
+
+The source URL can be the same Microsoft download link you already had (e.g. CI's old `ISO_URL`); such links can expire,
+and the import then fails at the download with HTTP 403.
 
 > **Licensing.** The bucket is private and the Worker only answers with your token. Do not make the URL public: this is
 > your licensed Windows media, and redistributing it is not allowed.
@@ -124,21 +165,32 @@ $t = Read-Host -AsSecureString 'image token'          # or set FWFLASH_IMAGE_TOK
   `%TEMP%\fwflash-iso\windows-<hash>.iso` (`-IsoCacheDir` changes it). A verified copy is reused without downloading.
 * `-WhatIf` **does** download: the edition check needs the ISO. The cache folder must not be on the stick you are about to
   wipe (the host-disk guard refuses that).
-* For CI set the secrets `ISO_URL` (the URL above) and `ISO_TOKEN` (the image token) and the variable `ISO_SHA256` – see [CI.md](CI.md).
+* For CI set the secrets `ISO_URL` (the URL above) and `ISO_TOKEN` (the same value as `IMAGE_TOKEN`) and the variable
+  `ISO_SHA256` – see [CI.md](CI.md). Measured on a GitHub-hosted runner: 8.43 GiB in ~3.8 min through the Worker, against ~1.1
+  min from Microsoft's CDN directly; the price of a stable, non-expiring URL. A signed vendor link with no manifest and no token
+  still works with `-Sha256` (the manifest is optional; HEAD falls back to a one-byte ranged GET).
 
 ## Operations
 
 * **Rotate the token:** `wrangler secret put IMAGE_TOKEN_NEXT` (accepted in addition to `IMAGE_TOKEN`), switch clients, then
-  update the `IMAGE_TOKEN` secret, re-run *deploy-worker* and delete `IMAGE_TOKEN_NEXT` (`wrangler secret delete`).
+  update the `IMAGE_TOKEN` **and** `ISO_TOKEN` secrets, re-run *deploy-worker* and delete `IMAGE_TOKEN_NEXT`
+  (`wrangler secret delete`). A wrong token gives HTTP 401 from the Worker ("Access denied" in `Get-FwFlashIso.ps1`).
 * **New Windows build:** run *import-image* again (`replace_existing` if space is short), then update `ISO_SHA256`.
   Clients that pin the old hash get a clear error ("the pinned one") instead of a silent different image.
-* **Brute-force protection:** tokens are 160+ bits, so guessing is infeasible; if you want rate-limiting anyway add a
-  Cloudflare WAF rate-limiting rule for `images.example.com` (free plan: one rule).
+* **Brute-force protection:** tokens are 160+ bits, so guessing is infeasible. With Bot Fight Mode off (step 8) a
+  Cloudflare WAF rate-limiting rule for `images.example.com` (free plan: one rule) is a cheap extra safety net.
 * **Cost watch:** *R2 → Metrics* shows storage; a leftover `.part` multipart upload from a cancelled import can be removed
   with `aws s3api list-multipart-uploads` / `abort-multipart-upload` (R2 also expires them after 7 days by default).
 
 ## What was and was not tested
 
-The Worker (`npm test` in `cloudflare/worker`), the download client, the builder integration and the workflow YAML
-(actionlint) are tested in CI. **The Cloudflare side itself – real R2 upload, Worker deployment, the custom domain and the
-import workflow against a real ISO – has not been run yet**; treat the first import as the integration test.
+Unit level (every CI run): the Worker (`npm test` in `cloudflare/worker`), the download client against a local HTTP server
+(resume, Range ignored, wrong token, hash mismatch, signed URL without manifest, HEAD refused), the builder integration and
+the workflow YAML (actionlint).
+
+End to end (December 2026, this repository): *deploy-worker* and the custom domain (401 without a token); *import-image*
+of the 9.05 GB ISO into R2 including the Worker check (206 with token, 401 without, manifest matches); and CI's `image` job
+downloading it from the Worker with `ISO_URL`/`ISO_TOKEN`, verifying the pinned SHA256, building the VHDX and verifying it offline.
+
+**Not exercised:** the `replace_existing` path, token rotation with `IMAGE_TOKEN_NEXT`, the Hyper-V boot test on a self-hosted
+runner, and whether the deploy token needs an R2 permission (add Workers R2 Storage: Edit only if a deploy asks for it).
