@@ -19,7 +19,6 @@ Describe 'New-FwFlashStick.ps1 parameter declaration' {
     }
     It 'takes the ISO from -IsoPath or -IsoUrl (neither is mandatory on its own; the script requires one at run time)' {
         $script:Cmd.Parameters.Keys | Should -Contain 'IsoUrl'
-        $script:Cmd.Parameters['IsoToken'].ParameterType.Name | Should -Be 'SecureString'
         $script:Cmd.Parameters['IsoPath'].Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory | Should -Not -Contain $true
     }
     It 'validates -IsoSha256 as 64 hex digits' {
@@ -31,9 +30,18 @@ Describe 'New-FwFlashStick.ps1 parameter declaration' {
         $script:Cmd.Parameters['VhdxSizeGB'].ParameterSets.Keys       | Should -Be @('Vhdx')
         $script:Cmd.Parameters['WindowsDriveLetter'].ParameterSets.Keys | Should -Be @('PostProcess')
     }
-    It 'uses SecureString for both secrets' {
-        $script:Cmd.Parameters['AdminPassword'].ParameterType.Name    | Should -Be 'SecureString'
-        $script:Cmd.Parameters['TailscaleAuthKey'].ParameterType.Name | Should -Be 'SecureString'
+    It 'refuses a plain string for every secret with a message that says how to fix it' {
+        $secure = ConvertTo-SecureString 'x' -AsPlainText -Force
+        foreach ($name in 'AdminPassword', 'TailscaleAuthKey', 'IsoToken') {
+            $bad = @{ $name = 'plain-text' }
+            $err = $null
+            try { & $script:Script -IsoPath 'D:\x.iso' -TargetDiskNumber 1 -WhatIf @bad } catch { $err = $_.Exception.Message }
+            $err | Should -Match "-$name must be a SecureString"
+            $err | Should -Match 'Read-Host -AsSecureString'
+            $err | Should -Not -Match 'plain-text'
+        }
+        $v = $script:Cmd.Parameters['TailscaleAuthKey'].Attributes.Where({ $_ -is [System.Management.Automation.ValidateScriptAttribute] })
+        $v.ScriptBlock.InvokeWithContext(@{}, @([psvariable]::new('_', $secure))) | Should -Be $true
     }
     It 'has comment-based help with synopsis and examples' {
         $h = Get-Help $script:Script
