@@ -41,7 +41,7 @@ Describe 'New-FwFlashStick.ps1 parameter declaration' {
             $err | Should -Not -Match 'plain-text'
         }
         $v = $script:Cmd.Parameters['TailscaleAuthKey'].Attributes.Where({ $_ -is [System.Management.Automation.ValidateScriptAttribute] })
-        $v.ScriptBlock.InvokeWithContext(@{}, @([psvariable]::new('_', $secure))) | Should -Be $true
+        $secure | ForEach-Object -Process $v.ScriptBlock | Should -Be $true
     }
     It 'has comment-based help with synopsis and examples' {
         $h = Get-Help $script:Script
