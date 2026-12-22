@@ -52,7 +52,8 @@ Before a wipe you see number, model, serial, size and partitions and must **type
 `Clear-Disk`; any difference aborts. `-WhatIf` runs every check and prints every action but writes
 nothing (the ISO is mounted read-only for the edition check and dismounted again).
 
-Secrets (`-AdminPassword`, `-TailscaleAuthKey`) are `SecureString` only and are never printed or put in
+Secrets (`-AdminPassword`, `-TailscaleAuthKey`) are `SecureString` only (a plain string is refused with a message that
+shows the fix: `$ts = Read-Host -AsSecureString 'Tailscale auth key'`) and are never printed or put in
 `BUILDINFO.txt`. **The finished stick holds both in plaintext** (`C:\Setup\firstlogon.ps1`,
 `C:\Setup\fwflash.config.json`) – see [Cleanup](#cleanup).
 

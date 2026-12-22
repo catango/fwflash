@@ -57,7 +57,8 @@ param(
     [ValidatePattern('^[0-9A-Fa-f]{64}$')]
     [string]$Sha256,
 
-    [securestring]$Token,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-Token must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'Token'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$Token,
 
     [ValidateNotNullOrEmpty()]
     [string]$OutputDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'fwflash-iso'),

@@ -93,6 +93,7 @@
 .NOTES
     Requires an elevated Windows PowerShell 5.1+ on Windows 10/11 x64.
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'AdminPassword', Justification = 'Declared [object] only to give a friendly error for plain strings; ValidateScript enforces SecureString')]
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High', DefaultParameterSetName = 'Disk')]
 param(
     [ValidateNotNullOrEmpty()]
@@ -104,7 +105,8 @@ param(
     [ValidatePattern('^[0-9A-Fa-f]{64}$')]
     [string]$IsoSha256,
 
-    [securestring]$IsoToken,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-IsoToken must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'IsoToken'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$IsoToken,
 
     [ValidateNotNullOrEmpty()]
     [string]$IsoCacheDir,
@@ -134,7 +136,8 @@ param(
     [ValidatePattern('^[^"/\\\[\]:;|=,+*?<>@\s][^"/\\\[\]:;|=,+*?<>@]{0,19}$')]
     [string]$AdminUser = 'fwadmin',
 
-    [securestring]$AdminPassword,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-AdminPassword must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'AdminPassword'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$AdminPassword,
 
     [ValidatePattern('^(?![0-9]+$)[A-Za-z0-9][A-Za-z0-9-]{0,14}$')]
     [string]$ComputerName = 'FWFLASH',
@@ -151,7 +154,8 @@ param(
     })]
     [string]$TimeZone = 'UTC',
 
-    [securestring]$TailscaleAuthKey,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-TailscaleAuthKey must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'TailscaleAuthKey'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$TailscaleAuthKey,
 
     [ValidatePattern('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')]
     [string]$TailscaleHostname = 'fwflash',

@@ -46,14 +46,17 @@
     Requires Windows 10/11 Pro with the Hyper-V feature, elevated PowerShell 5.1+.
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'Throw-away random test password for a throw-away VM')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'AdminPassword', Justification = 'Declared [object] only to give a friendly error for plain strings; ValidateScript enforces SecureString')]
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$IsoPath,
     [string]$Edition = 'Windows 11 Pro',
     [string]$WorkDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'fwflash-vhdx-test'),
     [string]$SwitchName = 'Default Switch',
-    [securestring]$AdminPassword,
-    [securestring]$TailscaleAuthKey,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-AdminPassword must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'AdminPassword'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$AdminPassword,
+    [ValidateScript({ if ($_ -is [securestring]) { $true } else { throw "-TailscaleAuthKey must be a SecureString, not a plain string. Use: `$secret = Read-Host -AsSecureString 'TailscaleAuthKey'  (or ConvertTo-SecureString `$text -AsPlainText -Force)" } })]
+    [object]$TailscaleAuthKey,
     [string]$TailscaleMsiPath,
     [ValidateRange(5, 240)][int]$TimeoutMinutes = 30,
     [string]$ExistingVhdx,
