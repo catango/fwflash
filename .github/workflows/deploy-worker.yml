@@ -46,7 +46,10 @@ jobs:
         env:
           HOST: ${{ vars.CF_IMAGE_HOSTNAME }}
         run: |
-          [[ "$HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] && [[ "$HOST" == *.* ]] || { echo "::error::Set the repository variable CF_IMAGE_HOSTNAME (e.g. images.example.com)"; exit 1; }
+          if ! { [[ "$HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] && [[ "$HOST" == *.* ]]; }; then
+            echo "::error::Set the repository variable CF_IMAGE_HOSTNAME (e.g. images.example.com)"
+            exit 1
+          fi
           sed -i "s/__HOSTNAME__/$HOST/" wrangler.toml
       - name: Deploy
         uses: cloudflare/wrangler-action@v3
